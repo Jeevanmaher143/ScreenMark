@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build ScreenMark",
+      "type": "process",
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "${workspaceFolder}\\build.bat"],
+      "problemMatcher": { "base": "$gcc", "fileLocation": ["relative", "${workspaceFolder}"] },
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "Run ScreenMark",
+      "type": "process",
+      "command": "${workspaceFolder}\\ScreenMark.exe",
+      "dependsOn": "Build ScreenMark",
+      "problemMatcher": [],
+      "group": { "kind": "test", "isDefault": true }
+    }
+  ]
+}
