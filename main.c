@@ -60,6 +60,7 @@ int WINAPI GdipDrawRectangle(void *g, void *pen, float x, float y, float w, floa
 int WINAPI GdipDrawEllipse(void *g, void *pen, float x, float y, float w, float h);
 int WINAPI GdipFillRectangle(void *g, void *brush, float x, float y, float w, float h);
 int WINAPI GdipFillEllipse(void *g, void *brush, float x, float y, float w, float h);
+int WINAPI GdipDrawPolygon(void *g, void *pen, const PointF *pts, int n);
 int WINAPI GdipFillPolygon(void *g, void *brush, const PointF *pts, int n, int mode);
 int WINAPI GdipSaveImageToFile(void *img, const WCHAR *file, const CLSID *enc, const EncParams *p);
 
@@ -69,7 +70,8 @@ int WINAPI GdipSaveImageToFile(void *img, const WCHAR *file, const CLSID *enc, c
 /* ------------------------------------------------------------------ */
 /* State                                                                */
 /* ------------------------------------------------------------------ */
-typedef enum { T_PEN, T_HIGHLIGHT, T_RECT, T_ELLIPSE, T_ARROW, T_ERASER, T_CLEAR } Tool;
+typedef enum { T_PEN, T_HIGHLIGHT, T_RECT, T_ELLIPSE, T_ARROW, T_ERASER, T_SELECT,
+               T_CLEAR, T_POLY, T_LINE } Tool;      /* this row has no toolbar button */
 
 typedef struct {
     Tool tool;
@@ -77,6 +79,7 @@ typedef struct {
     float size;
     PointF *pts;
     int n, cap;
+    int replaces;   /* 0, or 1 + index of the older shape this one replaces */
 } Shape;
 
 typedef struct {    /* 32-bit surface usable from both GDI and GDI+ */
@@ -87,7 +90,7 @@ typedef struct {    /* 32-bit surface usable from both GDI and GDI+ */
 } Surface;
 
 enum { HK_TOGGLE = 1, HK_SAVE, HK_CLEAR, HK_QUIT };
-enum { B_DRAW = 100, B_UNDO, B_REDO, B_CLEAR, B_SMALLER, B_BIGGER, B_SAVE, B_EXIT, B_MORE, B_COLOR = 200 };
+enum { B_DRAW = 100, B_UNDO, B_REDO, B_CLEAR, B_SMALLER, B_BIGGER, B_SAVE, B_EXIT, B_MORE, B_SLIDER, B_AUTO, B_COLOR = 200 };
 
 static const DWORD COLORS[] = { 0xFF3B30, 0xFF9500, 0xFFE600, 0x34C759, 0x0A84FF, 0xAF52DE, 0xFFFFFF, 0x000000 };
 #define NCOLORS ((int)(sizeof COLORS / sizeof *COLORS))
@@ -95,7 +98,7 @@ static const DWORD COLORS[] = { 0xFF3B30, 0xFF9500, 0xFFE600, 0x34C759, 0x0A84FF
 static const int COLOR_ORDER[NCOLORS] = { 7, 0, 1, 2, 3, 4, 5, 6 };
 #define NDEFAULT 2
 #define MINSIZE 1
-#define MAXSIZE 20
+#define MAXSIZE 60
 
 typedef struct { int id; RECT rc; const WCHAR *tip; } Button;
 
@@ -109,8 +112,12 @@ static int shapeCount, shapeTotal, shapeCap;  /* [count,total) can be redone */
 
 static Tool tool = T_PEN;
 static DWORD color = 0xFF3B30;
-static int size = 4;
-static BOOL drawMode, dragging, busy, colorsOpen;
+/* Thickness in real screen pixels, remembered per tool (same order as Tool). */
+static int sizes[] = { 4, 22, 4, 4, 4, 26, 1, 1, 1, 1 };
+static BOOL drawMode, dragging, busy, colorsOpen, autoShape = TRUE;
+static int selected = -1;           /* shape showing handles, or -1 */
+static int editing = -1;            /* handle being dragged, or -1 */
+#define MOUSE_BUSY (dragging || editing >= 0)
 
 static Button buttons[40];
 static int buttonCount, hoverId = -1, pressedId = -1;
@@ -152,8 +159,6 @@ static BOOL SurfaceInit(Surface *s, int w, int h, int format)
 
 static float StrokeWidth(const Shape *s)
 {
-    if (s->tool == T_HIGHLIGHT) return s->size * 4 + 6;
-    if (s->tool == T_ERASER) return s->size * 5 + 6;
     return s->size;
 }
 
@@ -203,6 +208,12 @@ static void DrawShape(void *g, const Shape *s)
             GdipFillEllipse(g, brush, s->pts[0].X - w / 2, s->pts[0].Y - w / 2, w, w);
         else
             GdipDrawLines(g, pen, s->pts, s->n);
+    } else if (s->tool == T_POLY) {
+        GdipSetPenLineJoin(pen, 2);
+        GdipDrawPolygon(g, pen, s->pts, s->n);
+    } else if (s->tool == T_LINE) {
+        GdipSetPenLineCap197819(pen, 2, 2, 0);
+        GdipDrawLines(g, pen, s->pts, s->n);
     } else if (s->n == 2) {
         x = min(s->pts[0].X, s->pts[1].X); cx = fabsf(s->pts[1].X - s->pts[0].X);
         y = min(s->pts[0].Y, s->pts[1].Y); cy = fabsf(s->pts[1].Y - s->pts[0].Y);
@@ -213,6 +224,16 @@ static void DrawShape(void *g, const Shape *s)
     GdipDeleteBrush(brush);
     GdipDeletePen(pen);
     GdipSetCompositingMode(g, 0);
+}
+
+static void DrawSelection(void *g);
+
+/* Index of the newest version of shape i. */
+static int Resolve(int i)
+{
+    int k;
+    for (k = shapeCount - 1; k > i; k--) if (shapes[k].replaces == i + 1) return k;
+    return i;
 }
 
 /* Rebuild part of the overlay (NULL = everything) and push it to the screen. */
@@ -234,10 +255,9 @@ static void Present(const RECT *area)
         memcpy(frame.bits + (size_t)y * screenW + r.left,
                canvas.bits + (size_t)y * screenW + r.left, (size_t)(r.right - r.left) * 4);
 
-    if (dragging) {
-        GdipSetClipRectI(frame.g, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
-        DrawShape(frame.g, &shapes[shapeCount]);
-    }
+    GdipSetClipRectI(frame.g, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
+    if (dragging) DrawShape(frame.g, &shapes[shapeCount]);
+    DrawSelection(frame.g);
     /* Fully transparent pixels let clicks fall through, so while drawing
        keep every pixel at an invisible alpha of 1. */
     if (drawMode)
@@ -265,7 +285,8 @@ static void RenderAll(void)
     for (i = 0; i < shapeCount; i++)
         if (shapes[i].tool == T_CLEAR) first = i;
     GdipGraphicsClear(canvas.g, 0);
-    for (i = first; i < shapeCount; i++) DrawShape(canvas.g, &shapes[i]);
+    for (i = first; i < shapeCount; i++)
+        if (!shapes[i].replaces) DrawShape(canvas.g, &shapes[Resolve(i)]);
     Present(NULL);
 }
 
@@ -317,24 +338,25 @@ static Shape *NewShape(Tool t)
     memset(s, 0, sizeof *s);
     s->tool = t;
     s->color = color;
-    s->size = size * ui;
+    s->size = (float)sizes[t];
     return s;
 }
 
 static void Undo(void)
 {
-    if (!dragging && shapeCount > 0) { shapeCount--; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
+    if (!MOUSE_BUSY && shapeCount > 0) { shapeCount--; if (tool != T_SELECT) selected = -1; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
 }
 
 static void Redo(void)
 {
-    if (!dragging && shapeCount < shapeTotal) { shapeCount++; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
+    if (!MOUSE_BUSY && shapeCount < shapeTotal) { shapeCount++; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
 }
 
 static void ClearAll(void)
 {
-    if (dragging || !shapeCount || shapes[shapeCount - 1].tool == T_CLEAR) return;
+    if (MOUSE_BUSY || !shapeCount || shapes[shapeCount - 1].tool == T_CLEAR) return;
     if (!NewShape(T_CLEAR)) return;
+    selected = -1;
     shapeTotal = ++shapeCount;
     RenderAll();
     InvalidateRect(toolbar, NULL, FALSE);
@@ -350,10 +372,15 @@ static void GrowRect(RECT *r, PointF p, float pad)
 
 static const RECT EMPTY = { 0x7FFFFFF, 0x7FFFFFF, -0x7FFFFFF, -0x7FFFFFF };
 
+static BOOL BeginEdit(int x, int y);
+
 static void BeginStroke(int x, int y)
 {
     RECT r = EMPTY;
-    Shape *s = NewShape(tool);
+    Shape *s;
+    if (BeginEdit(x, y)) return;
+    if (selected >= 0) { selected = -1; Present(NULL); }
+    s = NewShape(tool);
     if (!s || !AddPoint(s, (float)x, (float)y)) return;
     dragging = TRUE;
     SetCapture(overlay);
@@ -390,6 +417,458 @@ static void MoveStroke(int x, int y, BOOL constrain)
     Present(&r);
 }
 
+/* ------------------------------------------------------------------ */
+/* Auto shape: turn a rough pencil stroke into a clean shape            */
+/* ------------------------------------------------------------------ */
+#define RN 64                       /* points used for matching */
+#define MATCH 0.70f                 /* minimum match: 70% */
+#define MIN_AUTO 40                 /* smaller strokes are left alone (handwriting) */
+
+static float Dist(PointF a, PointF b)
+{
+    float dx = a.X - b.X, dy = a.Y - b.Y;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static float SegDist(PointF p, PointF a, PointF b)
+{
+    float dx = b.X - a.X, dy = b.Y - a.Y, len = dx * dx + dy * dy;
+    float t = len > 0 ? ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len : 0;
+    PointF q;
+    t = max(0, min(1, t));
+    q.X = a.X + t * dx;
+    q.Y = a.Y + t * dy;
+    return Dist(p, q);
+}
+
+static void Bounds(const PointF *p, int n, float *l, float *t, float *r, float *b)
+{
+    int i;
+    *l = *r = p[0].X;
+    *t = *b = p[0].Y;
+    for (i = 1; i < n; i++) {
+        *l = min(*l, p[i].X); *r = max(*r, p[i].X);
+        *t = min(*t, p[i].Y); *b = max(*b, p[i].Y);
+    }
+}
+
+/* RN points evenly spaced along the stroke; returns its length. */
+static float Resample(const PointF *p, int n, PointF *out)
+{
+    float total = 0, done = 0;
+    int i, k = 0;
+    for (i = 1; i < n; i++) total += Dist(p[i - 1], p[i]);
+    for (i = 1; i < n && k < RN; i++) {
+        float d = Dist(p[i - 1], p[i]);
+        while (k < RN && d > 0 && total * k / (RN - 1) <= done + d) {
+            float t = (total * k / (RN - 1) - done) / d;
+            out[k].X = p[i - 1].X + t * (p[i].X - p[i - 1].X);
+            out[k].Y = p[i - 1].Y + t * (p[i].Y - p[i - 1].Y);
+            k++;
+        }
+        done += d;
+    }
+    while (k < RN) out[k++] = p[n - 1];
+    return total;
+}
+
+static float EllipseMatch(const PointF *p, float length)
+{
+    float l, t, r, b, rx, ry, around, off = 0;
+    int i;
+    Bounds(p, RN, &l, &t, &r, &b);
+    rx = (r - l) / 2;
+    ry = (b - t) / 2;
+    if (min(rx, ry) < max(rx, ry) * 0.15f) return 0;
+    around = 3.14159f * (3 * (rx + ry) - sqrtf((3 * rx + ry) * (rx + 3 * ry)));
+    if (length < around * 0.75f || length > around * 1.4f) return 0;
+    for (i = 0; i < RN; i++) {
+        float x = (p[i].X - l - rx) / rx, y = (p[i].Y - t - ry) / ry;
+        off += fabsf(sqrtf(x * x + y * y) - 1);
+    }
+    return 1 - 3 * off / RN;
+}
+
+static float PolygonMatch(const PointF *p, float length, float diag, const PointF *v, int m)
+{
+    float around = 0, off = 0;
+    int i, k;
+    for (i = 0; i < m; i++) {
+        PointF a = v[(i + m - 1) % m], b = v[i], c = v[(i + 1) % m];
+        float ab = Dist(a, b), bc = Dist(b, c), angle;
+        if (ab < diag * 0.12f || bc < diag * 0.12f) return 0;
+        angle = ((a.X - b.X) * (c.X - b.X) + (a.Y - b.Y) * (c.Y - b.Y)) / (ab * bc);
+        if (angle > 0.94f || angle < -0.87f) return 0;      /* not a corner (20 to 150 degrees) */
+        around += bc;
+    }
+    if (length < around * 0.7f || length > around * 1.35f) return 0;
+    for (i = 0; i < RN; i++) {
+        float best = 1e9f;
+        for (k = 0; k < m; k++) best = min(best, SegDist(p[i], v[k], v[(k + 1) % m]));
+        off += best;
+    }
+    return 1 - 12 * off / RN / diag;
+}
+
+/* Drop the least important corners until "want" are left. */
+static int ReduceCorners(PointF *v, int m, int want)
+{
+    while (m > want) {
+        int i, drop = 0;
+        float least = 1e30f;
+        for (i = 0; i < m; i++) {
+            PointF a = v[(i + m - 1) % m], b = v[i], c = v[(i + 1) % m];
+            float area = fabsf((b.X - a.X) * (c.Y - a.Y) - (c.X - a.X) * (b.Y - a.Y));
+            if (area < least) { least = area; drop = i; }
+        }
+        memmove(v + drop, v + drop + 1, (m - drop - 1) * sizeof *v);
+        m--;
+    }
+    return m;
+}
+
+/* Returns the number of points in out (0 = no match) and the shape type. */
+static int Recognize(const PointF *pts, int n, PointF *out, Tool *type)
+{
+    PointF p[RN], quad[RN], tri[4];
+    float l, t, r, b, w, h, diag, length, gap, dev = 0, e, q3, q4;
+    int i;
+
+    if (n < 3) return 0;
+    Bounds(pts, n, &l, &t, &r, &b);
+    w = r - l;
+    h = b - t;
+    diag = sqrtf(w * w + h * h);
+    if (diag < MIN_AUTO) return 0;
+    length = Resample(pts, n, p);
+    gap = Dist(p[0], p[RN - 1]);
+
+    /* straight line */
+    for (i = 0; i < RN; i++) dev = max(dev, SegDist(p[i], p[0], p[RN - 1]));
+    if (gap > length * 0.92f && dev < gap * 0.07f) {
+        out[0] = p[0];
+        out[1] = p[RN - 1];
+        if (h < w * 0.07f) out[0].Y = out[1].Y = (p[0].Y + p[RN - 1].Y) / 2;
+        else if (w < h * 0.07f) out[0].X = out[1].X = (p[0].X + p[RN - 1].X) / 2;
+        *type = T_LINE;
+        return 2;
+    }
+
+    if (gap > length * 0.2f) return 0;      /* everything else must be closed */
+    memcpy(quad, p, sizeof p);
+    ReduceCorners(quad, RN, 4);
+    memcpy(tri, quad, sizeof tri);
+    ReduceCorners(tri, 4, 3);
+    e = EllipseMatch(p, length);
+    q4 = PolygonMatch(p, length, diag, quad, 4);
+    q3 = PolygonMatch(p, length, diag, tri, 3);
+    if (max(e, max(q3, q4)) < MATCH) return 0;
+
+    if (e >= q3 && e >= q4) {
+        float cx = (l + r) / 2, cy = (t + b) / 2;
+        if (fabsf(w - h) < max(w, h) * 0.2f) w = h = (w + h) / 2;   /* nearly round: circle */
+        out[0].X = cx - w / 2; out[0].Y = cy - h / 2;
+        out[1].X = cx + w / 2; out[1].Y = cy + h / 2;
+        *type = T_ELLIPSE;
+        return 2;
+    }
+    if (q3 >= q4 - 0.05f) {
+        for (i = 0; i < 3; i++) {           /* level an almost flat side */
+            PointF *a = &tri[i], *c = &tri[(i + 1) % 3];
+            if (fabsf(a->Y - c->Y) < fabsf(a->X - c->X) * 0.18f) { a->Y = c->Y = (a->Y + c->Y) / 2; break; }
+        }
+        memcpy(out, tri, 3 * sizeof *out);
+        *type = T_POLY;
+        return 3;
+    }
+    for (i = 0; i < 4; i++) {
+        float dx = fabsf(quad[i].X - quad[(i + 1) % 4].X), dy = fabsf(quad[i].Y - quad[(i + 1) % 4].Y);
+        if (min(dx, dy) > max(dx, dy) * 0.27f) break;       /* side tilted more than 15 degrees */
+    }
+    if (i < 4) {
+        memcpy(out, quad, 4 * sizeof *out);
+        *type = T_POLY;
+        return 4;
+    }
+    {
+        float cx = 0, cy = 0, ax = 0, ay = 0;
+        for (i = 0; i < 4; i++) { cx += quad[i].X / 4; cy += quad[i].Y / 4; }
+        for (i = 0; i < 4; i++) { ax += fabsf(quad[i].X - cx) / 4; ay += fabsf(quad[i].Y - cy) / 4; }
+        if (fabsf(ax - ay) < max(ax, ay) * 0.12f) ax = ay = (ax + ay) / 2;      /* square */
+        out[0].X = cx - ax; out[0].Y = cy - ay;
+        out[1].X = cx + ax; out[1].Y = cy + ay;
+        *type = T_RECT;
+        return 2;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Selecting, moving and resizing finished shapes                       */
+/* An edit is a new list entry that replaces an older one, so it can    */
+/* be undone like any other action.                                     */
+/* ------------------------------------------------------------------ */
+enum { H_MOVE = 8, H_START, H_END };        /* 0-7: box handles, clockwise from top left */
+static const int HX[8] = { -1, 0, 1, 1, 1, 0, -1, -1 }, HY[8] = { -1, -1, -1, 0, 1, 1, 1, 0 };
+static int editSource, editEntry;
+static PointF editFrom;
+
+static BOOL HasSelection(void)
+{
+    int i;
+    if (selected < 0 || selected >= shapeCount) return FALSE;
+    for (i = selected; i < shapeCount; i++) if (shapes[i].tool == T_CLEAR) return FALSE;
+    return shapes[Resolve(selected)].n > 0;
+}
+
+static BOOL HasEnds(const Shape *s) { return s->tool == T_LINE || s->tool == T_ARROW; }
+
+/* Center of a handle; box handles sit a little outside the shape. */
+static PointF HandlePos(const Shape *s, int k)
+{
+    float l, t, r, b, pad = s->size / 2 + 8 * ui;
+    PointF p;
+    if (k >= H_START) return s->pts[k - H_START];
+    Bounds(s->pts, s->n, &l, &t, &r, &b);
+    p.X = (l + r) / 2 + HX[k] * ((r - l) / 2 + pad);
+    p.Y = (t + b) / 2 + HY[k] * ((b - t) / 2 + pad);
+    return p;
+}
+
+static int HitHandle(float x, float y)
+{
+    const Shape *s;
+    int k, last;
+    if (!HasSelection()) return -1;
+    s = &shapes[Resolve(selected)];
+    k = HasEnds(s) ? H_START : 0;
+    last = HasEnds(s) ? H_END : 7;
+    for (; k <= last; k++) {
+        PointF p = HandlePos(s, k);
+        if (fabsf(p.X - x) <= 7 * ui && fabsf(p.Y - y) <= 7 * ui) return k;
+    }
+    return -1;
+}
+
+static void DrawSelection(void *g)
+{
+    const Shape *s;
+    void *pen, *white, *blue;
+    float d = 9 * ui;
+    int k, last;
+    if (!drawMode || dragging || !HasSelection()) return;
+    s = &shapes[Resolve(selected)];
+    GdipSetSmoothingMode(g, 4);
+    GdipCreatePen1(0xFF5AA9FF, ui, 2, &pen);
+    GdipCreateSolidFill(0xFFFFFFFF, &white);
+    GdipCreateSolidFill(0xFF2F6FED, &blue);
+    k = HasEnds(s) ? H_START : 0;
+    last = HasEnds(s) ? H_END : 7;
+    if (!k) {
+        PointF a = HandlePos(s, 0), b = HandlePos(s, 4);
+        GdipDrawRectangle(g, pen, a.X, a.Y, b.X - a.X, b.Y - a.Y);
+    }
+    for (; k <= last; k++) {
+        PointF p = HandlePos(s, k);
+        GdipFillEllipse(g, blue, p.X - d / 2 - ui, p.Y - d / 2 - ui, d + 2 * ui, d + 2 * ui);
+        GdipFillEllipse(g, white, p.X - d / 2 + ui, p.Y - d / 2 + ui, d - 2 * ui, d - 2 * ui);
+    }
+    GdipDeleteBrush(blue);
+    GdipDeleteBrush(white);
+    GdipDeletePen(pen);
+}
+
+/* Distance from a point to the visible line of a shape. */
+static float ShapeDist(const Shape *s, PointF p)
+{
+    float best = 1e9f, l, t, r, b;
+    int i;
+    if (s->n == 1) return Dist(p, s->pts[0]);
+    Bounds(s->pts, s->n, &l, &t, &r, &b);
+    if (s->tool == T_RECT || s->tool == T_ELLIPSE) {
+        PointF prev = { l, t }, c;
+        int sides = s->tool == T_RECT ? 4 : 48;
+        if (sides == 48) { prev.X = r; prev.Y = (t + b) / 2; }
+        for (i = 1; i <= sides; i++) {
+            if (sides == 4) {
+                c.X = i == 1 || i == 2 ? r : l;
+                c.Y = i == 2 || i == 3 ? b : t;
+            } else {
+                c.X = (l + r) / 2 + cosf(i * 6.28319f / 48) * (r - l) / 2;
+                c.Y = (t + b) / 2 + sinf(i * 6.28319f / 48) * (b - t) / 2;
+            }
+            best = min(best, SegDist(p, prev, c));
+            prev = c;
+        }
+        return best;
+    }
+    for (i = 1; i < s->n; i++) best = min(best, SegDist(p, s->pts[i - 1], s->pts[i]));
+    if (s->tool == T_POLY) best = min(best, SegDist(p, s->pts[s->n - 1], s->pts[0]));
+    return best;
+}
+
+/* Topmost shape whose line is under the point, else one that surrounds it. */
+static int FindShape(PointF p)
+{
+    int pass, i;
+    for (pass = 0; pass < 2; pass++)
+        for (i = shapeCount - 1; i >= 0 && shapes[i].tool != T_CLEAR; i--) {
+            const Shape *s;
+            float l, t, r, b;
+            if (shapes[i].replaces || shapes[i].tool == T_ERASER) continue;
+            s = &shapes[Resolve(i)];
+            if (s->n < 1) continue;
+            if (!pass) {
+                if (ShapeDist(s, p) <= s->size / 2 + 6 * ui) return i;
+            } else if (s->tool == T_RECT || s->tool == T_ELLIPSE || s->tool == T_POLY) {
+                Bounds(s->pts, s->n, &l, &t, &r, &b);
+                if (p.X >= l && p.X <= r && p.Y >= t && p.Y <= b) return i;
+            }
+        }
+    return -1;
+}
+
+/* Add an entry that replaces the selected shape with a copy of itself. */
+static Shape *CloneSelected(void)
+{
+    Shape src, *s;
+    PointF *pts;
+    if (!HasSelection()) return NULL;
+    src = shapes[Resolve(selected)];
+    pts = malloc(src.n * sizeof *pts);
+    if (!pts) return NULL;
+    memcpy(pts, src.pts, src.n * sizeof *pts);
+    s = NewShape(src.tool);
+    if (!s) { free(pts); return NULL; }
+    s->color = src.color;
+    s->size = src.size;
+    s->pts = pts;
+    s->n = s->cap = src.n;
+    s->replaces = selected + 1;
+    shapeTotal = ++shapeCount;
+    return s;
+}
+
+/* Shape that a drag starting at p would move, or -1. With the Select tool or
+   Ctrl held that is any shape; otherwise only the line of the one showing handles,
+   so it stays possible to draw inside or across shapes. */
+static int MoveTarget(PointF p)
+{
+    if (tool == T_SELECT || GetKeyState(VK_CONTROL) < 0) return FindShape(p);
+    if (HasSelection()) {
+        const Shape *s = &shapes[Resolve(selected)];
+        if (ShapeDist(s, p) <= s->size / 2 + 6 * ui) return selected;
+    }
+    return -1;
+}
+
+/* Returns TRUE when the click grabbed a handle or was used for selecting. */
+static BOOL BeginEdit(int x, int y)
+{
+    PointF p = { (float)x, (float)y };
+    int k = HitHandle(p.X, p.Y);
+    if (k < 0) {
+        int hit = MoveTarget(p);
+        if (hit >= 0) k = H_MOVE;
+        if (hit >= 0 || tool == T_SELECT) {
+            selected = hit;
+            Present(NULL);
+            InvalidateRect(toolbar, NULL, FALSE);
+        }
+    }
+    if (k < 0) return tool == T_SELECT;
+    editing = k;
+    editSource = Resolve(selected);
+    editEntry = -1;
+    editFrom = p;
+    SetCapture(overlay);
+    return TRUE;
+}
+
+static void MoveEdit(int x, int y)
+{
+    const Shape *src;
+    Shape *s;
+    float dx = x - editFrom.X, dy = y - editFrom.Y, l, t, r, b;
+    int i;
+
+    if (editEntry < 0) {
+        if (fabsf(dx) < 2 && fabsf(dy) < 2) return;     /* just a click */
+        if (!CloneSelected()) return;
+        editEntry = shapeCount - 1;
+    }
+    src = &shapes[editSource];
+    s = &shapes[editEntry];
+    if (editing == H_MOVE) {
+        for (i = 0; i < s->n; i++) { s->pts[i].X = src->pts[i].X + dx; s->pts[i].Y = src->pts[i].Y + dy; }
+    } else if (editing >= H_START) {
+        i = editing - H_START;
+        s->pts[i].X = src->pts[i].X + dx;
+        s->pts[i].Y = src->pts[i].Y + dy;
+    } else {
+        int hx = HX[editing], hy = HY[editing];
+        float w, h, sx = 1, sy = 1, ax, ay;
+        Bounds(src->pts, src->n, &l, &t, &r, &b);
+        w = r - l;
+        h = b - t;
+        if (hx && hy) {             /* corners keep the proportions */
+            float len = max(1, w * w + h * h);
+            sx = sy = max(8 / max(1, max(w, h)), 1 + (hx * dx * w + hy * dy * h) / len);
+        } else if (hx) {
+            if (w >= 1) sx = max(4, w + hx * dx) / w;
+        } else if (h >= 1) {
+            sy = max(4, h + hy * dy) / h;
+        }
+        ax = hx < 0 ? r : l;        /* the opposite side stays where it is */
+        ay = hy < 0 ? b : t;
+        for (i = 0; i < s->n; i++) {
+            s->pts[i].X = ax + (src->pts[i].X - ax) * sx;
+            s->pts[i].Y = ay + (src->pts[i].Y - ay) * sy;
+        }
+    }
+    RenderAll();
+}
+
+static void EndEdit(void)
+{
+    editing = -1;
+    InvalidateRect(toolbar, NULL, FALSE);
+}
+
+/* Thickness shown in the toolbar: the current tool's, or the selected shape's. */
+static int CurrentSize(void)
+{
+    if (tool != T_SELECT) return sizes[tool];
+    return HasSelection() ? (int)shapes[Resolve(selected)].size : 0;
+}
+
+static void SetSize(int v)
+{
+    static int entry = -1;          /* one slider drag = one undo step */
+    v = max(MINSIZE, min(MAXSIZE, v));
+    if (tool != T_SELECT) {
+        sizes[tool] = v;
+    } else if (HasSelection() && v != CurrentSize()) {
+        if (entry < 0 || entry != shapeCount - 1 || shapeTotal != shapeCount ||
+            shapes[entry].replaces != selected + 1) {
+            if (!CloneSelected()) return;
+            entry = shapeCount - 1;
+        }
+        shapes[entry].size = (float)v;
+        RenderAll();
+    }
+    InvalidateRect(toolbar, NULL, FALSE);
+}
+
+static void DeleteSelected(void)
+{
+    Shape *s = CloneSelected();
+    if (!s) return;
+    s->n = 0;
+    selected = -1;
+    RenderAll();
+    InvalidateRect(toolbar, NULL, FALSE);
+}
+
 static void EndStroke(void)
 {
     Shape *s = &shapes[shapeCount];
@@ -402,6 +881,22 @@ static void EndStroke(void)
     } else {
         DrawShape(canvas.g, s);
         shapeTotal = ++shapeCount;
+        if (shape) selected = shapeCount - 1;
+        if (s->tool == T_PEN && autoShape) {
+            PointF pts[4];
+            Tool type;
+            int i, n = Recognize(s->pts, s->n, pts, &type);
+            if (n) {                /* the original stroke comes back with Undo */
+                selected = shapeCount - 1;
+                s = CloneSelected();
+                if (s) {
+                    s->tool = type;
+                    s->n = 0;       /* clone has room for at least 3 points */
+                    for (i = 0; i < n; i++) if (!AddPoint(s, pts[i].X, pts[i].Y)) break;
+                    RenderAll();
+                } else selected = -1;
+            }
+        }
     }
     Present(NULL);
     InvalidateRect(toolbar, NULL, FALSE);
@@ -413,7 +908,7 @@ static void EndStroke(void)
 static void SetDrawMode(BOOL on)
 {
     LONG_PTR ex = GetWindowLongPtr(overlay, GWL_EXSTYLE);
-    if (dragging) ReleaseCapture();
+    if (MOUSE_BUSY) ReleaseCapture();
     if (on && !drawMode) previousWindow = GetForegroundWindow();
     drawMode = on;
     SetWindowLongPtr(overlay, GWL_EXSTYLE, on ? ex & ~(LONG_PTR)WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
@@ -427,8 +922,9 @@ static void SetDrawMode(BOOL on)
 
 static void SelectTool(Tool t)
 {
-    if (dragging) return;
+    if (MOUSE_BUSY) return;
     tool = t;
+    if (t != T_SELECT && selected >= 0) { selected = -1; Present(NULL); }
     if (!drawMode) SetDrawMode(TRUE);
     InvalidateRect(toolbar, NULL, FALSE);
 }
@@ -439,14 +935,17 @@ static void SelectColor(int i)
 {
     color = COLORS[i];
     if (tool == T_ERASER) tool = T_PEN;
+    if (tool == T_SELECT) {         /* recolor the selected shape */
+        Shape *s = CloneSelected();
+        if (s) { s->color = color; RenderAll(); }
+    }
     if (colorsOpen) ShowColors(FALSE);
     InvalidateRect(toolbar, NULL, FALSE);
 }
 
 static void ChangeSize(int d)
 {
-    size = max(MINSIZE, min(MAXSIZE, size + d));
-    InvalidateRect(toolbar, NULL, FALSE);
+    if (!MOUSE_BUSY) SetSize(CurrentSize() + d);
 }
 
 static BOOL WriteImage(Surface *shot, const WCHAR *path, BOOL jpg)
@@ -789,7 +1288,7 @@ static void SaveScreenshot(void)
     int choice;
     BOOL cropped = FALSE, save = FALSE;
 
-    if (busy || dragging) return;
+    if (busy || MOUSE_BUSY) return;
     busy = TRUE;
     if (!SurfaceInit(&shot, screenW, screenH, FMT_RGB32)) {
         MessageBoxW(toolbar, L"Not enough memory for the screenshot.", L"ScreenMark", MB_ICONERROR);
@@ -834,9 +1333,9 @@ static void SaveScreenshot(void)
 
 static void Command(int id)
 {
-    if (busy) return;
+    if (busy || editing >= 0) return;
     if (id >= B_COLOR) { SelectColor(id - B_COLOR); return; }
-    if (id <= T_ERASER) { SelectTool((Tool)id); return; }
+    if (id <= T_SELECT) { SelectTool((Tool)id); return; }
     switch (id) {
     case B_DRAW:    SetDrawMode(!drawMode); break;
     case B_UNDO:    Undo(); break;
@@ -845,6 +1344,7 @@ static void Command(int id)
     case B_SMALLER: ChangeSize(-1); break;
     case B_BIGGER:  ChangeSize(1); break;
     case B_SAVE:    SaveScreenshot(); break;
+    case B_AUTO:    autoShape = !autoShape; InvalidateRect(toolbar, NULL, FALSE); break;
     case B_MORE:    ShowColors(!colorsOpen); break;
     case B_EXIT:    DestroyWindow(overlay); break;
     }
@@ -867,9 +1367,14 @@ static void KeyDown(WPARAM key)
     case 'C': Command(T_ELLIPSE); break;
     case 'A': Command(T_ARROW); break;
     case 'E': Command(T_ERASER); break;
+    case 'V': Command(T_SELECT); break;
+    case 'S': Command(B_AUTO); break;
     case VK_OEM_4: Command(B_SMALLER); break;   /* [ */
     case VK_OEM_6: Command(B_BIGGER); break;    /* ] */
-    case VK_DELETE: Command(B_CLEAR); break;
+    case VK_DELETE:
+        if (tool != T_SELECT) Command(B_CLEAR);
+        else if (!busy && !MOUSE_BUSY) DeleteSelected();
+        break;
     case VK_ESCAPE: if (!busy) SetDrawMode(FALSE); break;
     }
 }
@@ -904,15 +1409,17 @@ static void LayoutToolbar(void)
     AddButton(&x, T_ELLIPSE, 36, L"Circle (C, hold Shift for a perfect circle)");
     AddButton(&x, T_ARROW, 36, L"Arrow (A)");
     AddButton(&x, T_ERASER, 36, L"Eraser (E)");
+    AddButton(&x, T_SELECT, 36, L"Select: move, resize, recolor or delete a shape (V)");
+    AddButton(&x, B_AUTO, 36, L"Auto shape on/off: rough pencil shapes become clean ones (S)");
     x += 8;
     for (i = 0; i < (colorsOpen ? NCOLORS : NDEFAULT); i++)
         AddButton(&x, B_COLOR + COLOR_ORDER[i], 24, names[COLOR_ORDER[i]]);
     AddButton(&x, B_MORE, 24, colorsOpen ? L"Fewer colors" : L"All colors");
     x += 8;
     AddButton(&x, B_SMALLER, 28, L"Thinner ([ or mouse wheel)");
-    x += 28;                        /* size preview goes here */
+    AddButton(&x, B_SLIDER, 100, L"Thickness: drag to adjust");
     AddButton(&x, B_BIGGER, 28, L"Thicker (] or mouse wheel)");
-    x += 8;
+    x += 54;                        /* "12 px" goes here */
     AddButton(&x, B_UNDO, 36, L"Undo (Ctrl+Z)");
     AddButton(&x, B_REDO, 36, L"Redo (Ctrl+Y)");
     AddButton(&x, B_CLEAR, 36, L"Clear everything (Delete or Ctrl+Alt+C)");
@@ -965,6 +1472,16 @@ static void PaintIcon(void *g, int id, DWORD argb)
         GdipDrawLines(g, pen, p, 6);
         Line(g, pen, 8, 9, 15, 16);
         Line(g, pen, 11, 20, 20, 20);
+        break; }
+    case T_SELECT: {
+        int i;
+        GdipDrawRectangle(g, pen, 5, 5, 14, 14);
+        for (i = 0; i < 4; i++) GdipFillRectangle(g, brush, i & 1 ? 16.0f : 2.0f, i & 2 ? 16.0f : 2.0f, 6, 6);
+        break; }
+    case B_AUTO: {
+        PointF p[] = { {9,3}, {16,14}, {2,14}, {9,3} };
+        GdipDrawLines(g, pen, p, 4);
+        GdipDrawEllipse(g, pen, 11, 10, 11, 11);
         break; }
     case B_UNDO: case B_REDO: {
         PointF arc[] = { {4,9}, {14,9}, {18,11}, {19,14}, {18,17}, {14,19}, {9,19} };
@@ -1031,7 +1548,7 @@ static void PaintToolbar(HDC target)
     for (i = 0; i < buttonCount; i++) {
         Button *b = &buttons[i];
         float cx = (b->rc.left + b->rc.right) / 2.0f, cy = (b->rc.top + b->rc.bottom) / 2.0f;
-        BOOL active = b->id == B_DRAW ? drawMode : (b->id <= T_ERASER && drawMode && b->id == (int)tool);
+        BOOL active = b->id == B_DRAW ? drawMode : b->id == B_AUTO ? autoShape : (b->id <= T_SELECT && drawMode && b->id == (int)tool);
         BOOL enabled = b->id == B_UNDO ? shapeCount > 0 : b->id == B_REDO ? shapeCount < shapeTotal : TRUE;
 
         if (b->id >= B_COLOR) {
@@ -1039,6 +1556,19 @@ static void PaintToolbar(HDC target)
             if (c == color) FillDot(s.g, cx, cy, 24 * ui, 0xFF5AA9FF);
             FillDot(s.g, cx, cy, 20 * ui, c == color ? 0xFF24262B : 0xFF7A7F89);
             FillDot(s.g, cx, cy, (c == color ? 16 : 18) * ui, 0xFF000000 | c);
+            continue;
+        }
+        if (b->id == B_SLIDER) {
+            float left = b->rc.left + PX(8), width = b->rc.right - PX(8) - left;
+            float at = width * (max(MINSIZE, CurrentSize()) - MINSIZE) / (MAXSIZE - MINSIZE);
+            void *br;
+            GdipCreateSolidFill(0xFF5C616B, &br);
+            GdipFillRectangle(s.g, br, left, cy - 2 * ui, width, 4 * ui);
+            GdipDeleteBrush(br);
+            GdipCreateSolidFill(0xFF2F6FED, &br);
+            GdipFillRectangle(s.g, br, left, cy - 2 * ui, at, 4 * ui);
+            GdipDeleteBrush(br);
+            FillDot(s.g, left + at, cy, (hoverId == B_SLIDER ? 17 : 15) * ui, 0xFFF2F3F5);
             continue;
         }
         if (active || (b->id == hoverId && enabled)) {
@@ -1060,8 +1590,21 @@ static void PaintToolbar(HDC target)
         PaintIcon(s.g, b->id, enabled ? 0xFFF2F3F5 : 0xFF5C616B);
         GdipResetWorldTransform(s.g);
 
-        if (b->id == B_SMALLER)     /* size preview sits right of the minus button */
-            FillDot(s.g, b->rc.right + 15 * ui, cy, (3 + size) * ui, 0xFFF2F3F5);
+        if (b->id == B_BIGGER) {    /* thickness value sits right of the plus button */
+            RECT r = { b->rc.right, b->rc.top, b->rc.right + PX(52), b->rc.bottom };
+            WCHAR text[16];
+            HFONT font = CreateFontW(-PX(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                     ANTIALIASED_QUALITY, 0, L"Segoe UI");
+            HGDIOBJ old = SelectObject(s.dc, font);
+            if (CurrentSize()) swprintf(text, 16, L"%d px", CurrentSize());
+            else wcscpy(text, L"- px");         /* Select tool with nothing selected */
+            SetTextColor(s.dc, RGB(242, 243, 245));
+            SetBkMode(s.dc, TRANSPARENT);
+            DrawTextW(s.dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(s.dc, old);
+            DeleteObject(font);
+            GdiFlush();
+        }
     }
     GdiFlush();
     BitBlt(target, 0, 0, toolbarW, toolbarH, s.dc, 0, 0, SRCCOPY);
@@ -1121,6 +1664,18 @@ static void ShowColors(BOOL open)
     InvalidateRect(toolbar, NULL, FALSE);
 }
 
+/* Set the thickness from a mouse position on the slider. */
+static void SlideTo(int x)
+{
+    int i;
+    for (i = 0; i < buttonCount; i++)
+        if (buttons[i].id == B_SLIDER) {
+            int left = buttons[i].rc.left + PX(8), width = buttons[i].rc.right - PX(8) - left;
+            int pos = max(0, min(width, x - left));
+            SetSize(MINSIZE + (pos * (MAXSIZE - MINSIZE) + width / 2) / width);
+        }
+}
+
 static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     int id;
@@ -1133,6 +1688,7 @@ static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return MA_NOACTIVATE;
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, hwnd, 0 };
+        if (pressedId == B_SLIDER && GetCapture() == hwnd) { SlideTo(GET_X_LPARAM(lp)); return 0; }
         id = HitButton(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (id != hoverId) { hoverId = id; InvalidateRect(hwnd, NULL, FALSE); }
         TrackMouseEvent(&t);
@@ -1144,8 +1700,23 @@ static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
         pressedId = HitButton(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (pressedId == B_SLIDER && !busy) {
+            SetCapture(hwnd);
+            SlideTo(GET_X_LPARAM(lp));
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (!busy) ChangeSize(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1);
+        return 0;
+    case WM_CAPTURECHANGED:
+        pressedId = -1;
         return 0;
     case WM_LBUTTONUP:
+        if (pressedId == B_SLIDER) {
+            pressedId = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
         id = HitButton(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (id >= 0 && id == pressedId) { pressedId = -1; Command(id); }
         pressedId = -1;
@@ -1177,28 +1748,42 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == HK_QUIT) Command(B_EXIT);
         return 0;
     case WM_LBUTTONDOWN:
-        if (drawMode && !busy && !dragging) BeginStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (drawMode && !busy && !MOUSE_BUSY) BeginStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_MOUSEMOVE:
         if (dragging) MoveStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), (wp & MK_SHIFT) != 0);
+        else if (editing >= 0) MoveEdit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_LBUTTONUP:
-        if (dragging) ReleaseCapture();     /* ends in WM_CAPTURECHANGED */
+        if (MOUSE_BUSY) ReleaseCapture();   /* ends in WM_CAPTURECHANGED */
         return 0;
     case WM_CAPTURECHANGED:
         if (dragging) EndStroke();
+        if (editing >= 0) EndEdit();
         return 0;
     case WM_MOUSEWHEEL:
-        if (!busy && !dragging) ChangeSize(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1);
+        if (!busy) ChangeSize(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1);
         return 0;
     case WM_KEYDOWN:
         KeyDown(wp);
         return 0;
-    case WM_SETCURSOR:
-        SetCursor(LoadCursor(NULL, IDC_CROSS));
-        return TRUE;
+    case WM_SETCURSOR: {
+        POINT p;
+        int k;
+        LPCWSTR id = tool == T_SELECT ? IDC_ARROW : IDC_CROSS;
+        GetCursorPos(&p);
+        ScreenToClient(hwnd, &p);
+        k = HitHandle((float)p.x, (float)p.y);
+        if (k < 0) {
+            PointF at = { (float)p.x, (float)p.y };
+            if (MoveTarget(at) >= 0) id = IDC_SIZEALL;
+        }
+        if (k >= H_START) id = IDC_SIZEALL;
+        else if (k >= 0) id = k % 4 == 0 ? IDC_SIZENWSE : k % 4 == 1 ? IDC_SIZENS : k % 4 == 2 ? IDC_SIZENESW : IDC_SIZEWE;
+        SetCursor(LoadCursorW(NULL, id));
+        return TRUE; }
     case WM_DISPLAYCHANGE:
-        if (dragging) ReleaseCapture();
+        if (MOUSE_BUSY) ReleaseCapture();
         if (!ResizeToDesktop()) DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:

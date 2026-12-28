@@ -26,11 +26,19 @@ Create a desktop shortcut to `ScreenMark.exe`, open its Properties, click **Shor
 |---|---|
 | P / H / E | Pen / Highlighter / Eraser |
 | R / C / A | Rectangle / Circle / Arrow (Shift = square or perfect circle) |
+| V | Select a shape: drag to move, drag a handle to resize, Delete to remove it |
+| Drag the line of a new shape | Move it |
+| Ctrl + drag any shape | Move it, with any tool |
+| S | Auto shape on / off |
 | 1 - 8 | Colors (the toolbar shows black and red; > shows all) |
-| [ ] or mouse wheel | Pen size |
+| Slider, [ ] or mouse wheel | Thickness, 1 - 60 px (each tool keeps its own) |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
-| Delete | Clear |
+| Delete | Clear (with Select: remove the selected shape) |
 | Ctrl+S | Save screenshot |
 | Esc | Stop drawing (marks stay visible) |
 
 For a screenshot, drag over the area you want (a single click takes the whole monitor), then choose **Save** (Enter), **Copy** (Ctrl+C) or **Delete** (Delete or Esc). Drag again to pick a different area.
+
+## Auto shape
+
+A rough pencil circle, ellipse, rectangle, triangle, four-sided shape or straight line that matches by at least 70% becomes a clean shape. Undo brings the original stroke back. Strokes smaller than 40 px are left alone. Drag the handles that appear to resize: corners keep the proportions, sides stretch.
