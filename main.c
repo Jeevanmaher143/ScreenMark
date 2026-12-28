@@ -376,7 +376,7 @@ static void RenderAll(void)
         if (shapes[i].tool == T_CLEAR) first = i;
     GdipGraphicsClear(canvas.g, 0);
     for (i = first; i < shapeCount; i++)
-        if (!shapes[i].replaces) DrawShape(canvas.g, &shapes[Resolve(i)]);
+        if (!shapes[i].replaces && !(editor.hwnd && editor.index == i)) DrawShape(canvas.g, &shapes[Resolve(i)]);
     Present(NULL);
 }
 
@@ -758,7 +758,7 @@ static void DrawSelection(void *g)
     void *pen, *white, *blue;
     float d = 9 * ui;
     int k, last;
-    if (!drawMode || dragging || !HasSelection()) return;
+    if (!drawMode || dragging || editor.hwnd || !HasSelection()) return;
     s = &shapes[Resolve(selected)];
     GdipSetSmoothingMode(g, 4);
     GdipCreatePen1(0xFF5AA9FF, ui, 2, &pen);
@@ -1084,10 +1084,10 @@ static COLORREF ToRef(DWORD c) { return RGB((c >> 16) & 255, (c >> 8) & 255, c &
 
 static DWORD EditorPaper(void)
 {
-    DWORD c = editor.color;
-    if (editor.type == T_NOTE) return NotePaper(c);
-    /* light text needs a dark box to be readable while typing */
-    return ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255) > 1700 ? 0x24262B : 0xFFFFFF;
+    if (editor.type == T_NOTE) return NotePaper(editor.color);
+    /* Text: this color is made transparent. The caret inverts what is under it,
+       so using the opposite of the text color gives a caret in the text color. */
+    return ~editor.color & 0xFFFFFF;
 }
 
 /* Grow the window with the text. */
@@ -1116,8 +1116,10 @@ static void StyleEditor(void)
     HFONT old = editor.font;
     HBRUSH oldPaper = editor.paper;
     editor.font = CreateFontW(-editor.size, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                              CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                              /* soft edges would mix with the transparent color */
+                              editor.type == T_TEXT ? NONANTIALIASED_QUALITY : CLEARTYPE_QUALITY, 0, L"Segoe UI");
     editor.paper = CreateSolidBrush(ToRef(EditorPaper()));
+    if (editor.type == T_TEXT) SetLayeredWindowAttributes(editor.hwnd, ToRef(EditorPaper()), 0, LWA_COLORKEY);
     SendMessageW(editor.edit, WM_SETFONT, (WPARAM)editor.font, TRUE);
     if (old) DeleteObject(old);
     if (oldPaper) DeleteObject(oldPaper);
@@ -1259,7 +1261,8 @@ static void OpenEditor(int index, int x, int y)
     wc.lpfnWndProc = EditorProc;
     wc.lpszClassName = L"ScreenMarkEditor";
     RegisterClassW(&wc);            /* fails harmlessly after the first time */
-    editor.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ScreenMarkEditor", L"ScreenMark text",
+    editor.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (editor.type == T_TEXT ? WS_EX_LAYERED : 0),
+                                  L"ScreenMarkEditor", L"ScreenMark text",
                                   WS_POPUP | WS_CLIPCHILDREN, editor.x + screenX, editor.y + screenY,
                                   editor.w, PX(40), overlay, NULL, inst, NULL);
     if (!editor.hwnd) return;
@@ -1267,6 +1270,7 @@ static void OpenEditor(int index, int x, int y)
                                   0, 0, 10, 10, editor.hwnd, NULL, inst, NULL);
     plainEdit = (WNDPROC)SetWindowLongPtrW(editor.edit, GWLP_WNDPROC, (LONG_PTR)EditKeys);
     StyleEditor();
+    RenderAll();                    /* hides the old version of the text */
     SendMessageW(editor.edit, EM_SETSEL, wcslen(text), wcslen(text));
     ShowWindow(editor.hwnd, SW_SHOW);
     SetForegroundWindow(editor.hwnd);
@@ -1768,15 +1772,27 @@ static void KeyDown(WPARAM key)
 /* Toolbar                                                              */
 /* ------------------------------------------------------------------ */
 
+#define BAR_H 32                    /* toolbar height, button and icon size at 100% scaling */
+#define BTN 25
+#define ICON 15
+
 static int toolbarW, toolbarH;
+static int dividers[8], dividerCount;
 
 static void AddButton(int *x, int id, int w, const WCHAR *tip)
 {
     Button *b = &buttons[buttonCount++];
     b->id = id;
     b->tip = tip;
-    SetRect(&b->rc, PX(*x), PX(6), PX(*x + w), PX(42));
+    SetRect(&b->rc, PX(*x), PX((BAR_H - BTN) / 2), PX(*x + w), PX((BAR_H + BTN) / 2));
     *x += w + 2;
+}
+
+/* Thin line between groups of buttons. */
+static void AddDivider(int *x)
+{
+    dividers[dividerCount++] = *x + 3;
+    *x += 8;
 }
 
 static void LayoutToolbar(void)
@@ -1784,42 +1800,43 @@ static void LayoutToolbar(void)
     static const WCHAR *names[] = {
         L"Red (1)", L"Orange (2)", L"Yellow (3)", L"Green (4)",
         L"Blue (5)", L"Purple (6)", L"White (7)", L"Black (8)" };
-    int x = 18, i;
-    buttonCount = 0;
-    AddButton(&x, B_DRAW, 36, L"Drawing on/off (Ctrl+Alt+D, Esc to stop)");
-    x += 8;
-    AddButton(&x, T_PEN, 36, L"Pen (P)");
-    AddButton(&x, T_HIGHLIGHT, 36, L"Highlighter (H)");
-    AddButton(&x, T_RECT, 36, L"Rectangle (R, hold Shift for a square)");
-    AddButton(&x, T_ELLIPSE, 36, L"Circle (C, hold Shift for a perfect circle)");
-    AddButton(&x, T_ARROW, 36, L"Arrow (A)");
-    AddButton(&x, T_TEXT, 36, L"Text: click anywhere and type (T)");
-    AddButton(&x, T_NOTE, 36, L"Note: a small notepad (N)");
-    AddButton(&x, T_ERASER, 36, L"Eraser (E)");
-    AddButton(&x, T_SELECT, 36, L"Select: move, resize, recolor or delete a shape (V)");
-    AddButton(&x, B_AUTO, 36, L"Auto shape on/off: rough pencil shapes become clean ones (S)");
-    x += 8;
+    int x = 16, i;
+    buttonCount = dividerCount = 0;
+    AddButton(&x, B_DRAW, BTN, L"Drawing on/off (Ctrl+Alt+D, Esc to stop)");
+    AddDivider(&x);
+    AddButton(&x, T_PEN, BTN, L"Pen (P)");
+    AddButton(&x, T_HIGHLIGHT, BTN, L"Highlighter (H)");
+    AddButton(&x, T_RECT, BTN, L"Rectangle (R, hold Shift for a square)");
+    AddButton(&x, T_ELLIPSE, BTN, L"Circle (C, hold Shift for a perfect circle)");
+    AddButton(&x, T_ARROW, BTN, L"Arrow (A)");
+    AddButton(&x, T_TEXT, BTN, L"Text: click anywhere and type (T)");
+    AddButton(&x, T_NOTE, BTN, L"Note: a small notepad (N)");
+    AddButton(&x, T_ERASER, BTN, L"Eraser (E)");
+    AddButton(&x, T_SELECT, BTN, L"Select: move, resize, recolor or delete a shape (V)");
+    AddButton(&x, B_AUTO, BTN, L"Auto shape on/off: rough pencil shapes become clean ones (S)");
+    AddDivider(&x);
     for (i = 0; i < (colorsOpen ? NCOLORS : NDEFAULT); i++)
-        AddButton(&x, B_COLOR + COLOR_ORDER[i], 24, names[COLOR_ORDER[i]]);
-    AddButton(&x, B_MORE, 24, colorsOpen ? L"Fewer colors" : L"All colors");
-    x += 8;
-    AddButton(&x, B_SMALLER, 28, L"Thinner ([ or mouse wheel)");
-    AddButton(&x, B_SLIDER, 100, L"Thickness: drag to adjust");
-    AddButton(&x, B_BIGGER, 28, L"Thicker (] or mouse wheel)");
-    x += 54;                        /* "12 px" goes here */
+        AddButton(&x, B_COLOR + COLOR_ORDER[i], 18, names[COLOR_ORDER[i]]);
+    AddButton(&x, B_MORE, 18, colorsOpen ? L"Fewer colors" : L"All colors");
+    AddDivider(&x);
+    AddButton(&x, B_SMALLER, 20, L"Thinner ([ or mouse wheel)");
+    AddButton(&x, B_SLIDER, 64, L"Thickness: drag to adjust");
+    AddButton(&x, B_BIGGER, 20, L"Thicker (] or mouse wheel)");
+    x += 38;                        /* "12 px" goes here */
     opacityOpen = OpacityShown();
     if (opacityOpen) {
-        AddButton(&x, B_OPACITY, 100, L"Highlighter opacity: drag to adjust (Shift + mouse wheel)");
-        x += 46;                    /* "40%" goes here */
+        AddButton(&x, B_OPACITY, 64, L"Highlighter opacity: drag to adjust (Shift + mouse wheel)");
+        x += 34;                    /* "40%" goes here */
     }
-    AddButton(&x, B_UNDO, 36, L"Undo (Ctrl+Z)");
-    AddButton(&x, B_REDO, 36, L"Redo (Ctrl+Y)");
-    AddButton(&x, B_CLEAR, 36, L"Clear everything (Delete or Ctrl+Alt+C)");
-    AddButton(&x, B_SAVE, 36, L"Screenshot: select an area (Ctrl+S or Ctrl+Alt+S)");
-    x += 8;
-    AddButton(&x, B_EXIT, 36, L"Exit (Ctrl+Alt+Q)");
+    AddDivider(&x);
+    AddButton(&x, B_UNDO, BTN, L"Undo (Ctrl+Z)");
+    AddButton(&x, B_REDO, BTN, L"Redo (Ctrl+Y)");
+    AddButton(&x, B_CLEAR, BTN, L"Clear everything (Delete or Ctrl+Alt+C)");
+    AddButton(&x, B_SAVE, BTN, L"Screenshot: select an area (Ctrl+S or Ctrl+Alt+S)");
+    AddDivider(&x);
+    AddButton(&x, B_EXIT, BTN, L"Exit (Ctrl+Alt+Q)");
     toolbarW = PX(x + 4);
-    toolbarH = PX(48);
+    toolbarH = PX(BAR_H);
 }
 
 static void Line(void *g, void *pen, float x1, float y1, float x2, float y2)
@@ -1828,18 +1845,70 @@ static void Line(void *g, void *pen, float x1, float y1, float x2, float y2)
     GdipDrawLines(g, pen, p, 2);
 }
 
+/* Icon from the Windows icon font, or 0 when it is drawn by PaintIcon. */
+static WCHAR IconGlyph(int id)
+{
+    switch (id) {
+    case T_PEN:       return 0xE70F;
+    case T_HIGHLIGHT: return 0xE7E6;
+    case T_ERASER:    return 0xE75C;
+    case T_NOTE:      return 0xE70B;
+    case B_UNDO:      return 0xE7A7;
+    case B_REDO:      return 0xE7A6;
+    case B_CLEAR:     return 0xE74D;
+    case B_SAVE:      return 0xE722;
+    case B_EXIT:      return 0xE8BB;
+    case B_SMALLER:   return 0xE738;
+    case B_BIGGER:    return 0xE710;
+    case B_MORE:      return colorsOpen ? 0xE76B : 0xE76C;
+    }
+    return 0;
+}
+
+/* Windows 11 has "Segoe Fluent Icons", Windows 10 "Segoe MDL2 Assets" (same codes). */
+static HFONT IconFont(HDC dc, int px)
+{
+    static const WCHAR *names[] = { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" };
+    WCHAR face[LF_FACESIZE];
+    int i;
+    for (i = 0; i < 2; i++) {
+        HFONT f = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, names[i]);
+        HGDIOBJ old = SelectObject(dc, f);
+        GetTextFaceW(dc, LF_FACESIZE, face);
+        SelectObject(dc, old);
+        if (!_wcsicmp(face, names[i])) return f;
+        DeleteObject(f);
+    }
+    return NULL;
+}
+
+/* Filled rectangle with rounded corners. */
+static void FillRound(void *g, const RECT *r, float radius, DWORD argb)
+{
+    void *pen, *brush;
+    float x = r->left + radius, y = r->top + radius;
+    float w = r->right - r->left - 2 * radius, h = r->bottom - r->top - 2 * radius;
+    GdipCreateSolidFill(argb, &brush);
+    GdipCreatePen1(argb, 2 * radius, 2, &pen);
+    GdipSetPenLineJoin(pen, 2);
+    GdipDrawRectangle(g, pen, x, y, w, h);
+    GdipFillRectangle(g, brush, x, y, w, h);
+    GdipDeletePen(pen);
+    GdipDeleteBrush(brush);
+}
+
 /* Icons are drawn on a 24 x 24 grid. */
 static void PaintIcon(void *g, int id, DWORD argb)
 {
     void *pen, *brush;
-    GdipCreatePen1(argb, 2, 2, &pen);
+    GdipCreatePen1(argb, 1.7f, 2, &pen);      /* same weight as the icon font */
     GdipSetPenLineCap197819(pen, 2, 2, 0);
     GdipSetPenLineJoin(pen, 2);
     GdipCreateSolidFill(argb, &brush);
     switch (id) {
     case B_DRAW: {
-        PointF p[] = { {6,3}, {6,19}, {10,15}, {13,21}, {16,20}, {13,14}, {18,14} };
-        GdipFillPolygon(g, brush, p, 7, 0);
+        PointF p[] = { {6,3}, {6,19}, {10.2f,15.2f}, {12.8f,21}, {15.4f,19.8f}, {12.8f,14.2f}, {18.4f,14.2f}, {6,3} };
+        GdipDrawLines(g, pen, p, 8);
         break; }
     case T_PEN: {
         PointF p[] = { {4,20}, {5,15}, {16,4}, {20,8}, {9,19}, {4,20} };
@@ -1867,8 +1936,8 @@ static void PaintIcon(void *g, int id, DWORD argb)
         break; }
     case T_SELECT: {
         int i;
-        GdipDrawRectangle(g, pen, 5, 5, 14, 14);
-        for (i = 0; i < 4; i++) GdipFillRectangle(g, brush, i & 1 ? 16.0f : 2.0f, i & 2 ? 16.0f : 2.0f, 6, 6);
+        GdipDrawRectangle(g, pen, 4.5f, 4.5f, 15, 15);
+        for (i = 0; i < 4; i++) GdipFillEllipse(g, brush, i & 1 ? 16.5f : 1.5f, i & 2 ? 16.5f : 1.5f, 6, 6);
         break; }
     case T_TEXT:
         Line(g, pen, 5, 5, 19, 5);
@@ -1944,7 +2013,7 @@ static void FillDot(void *g, float cx, float cy, float d, DWORD argb)
 static void DrawValue(HDC dc, const Button *b, int width, const WCHAR *text)
 {
     RECT r = { b->rc.right, b->rc.top, b->rc.right + PX(width), b->rc.bottom };
-    HFONT font = CreateFontW(-PX(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    HFONT font = CreateFontW(-PX(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                              ANTIALIASED_QUALITY, 0, L"Segoe UI");
     HGDIOBJ old = SelectObject(dc, font);
     SetTextColor(dc, RGB(242, 243, 245));
@@ -1958,25 +2027,38 @@ static void DrawValue(HDC dc, const Button *b, int width, const WCHAR *text)
 static void PaintToolbar(HDC target)
 {
     Surface s;
+    HFONT icons;
     int i;
     if (!SurfaceInit(&s, toolbarW, toolbarH, FMT_RGB32)) return;
     GdipGraphicsClear(s.g, 0xFF24262B);
     GdipSetSmoothingMode(s.g, 4);
 
-    for (i = 0; i < 3; i++)         /* drag handle */
-        FillDot(s.g, 9 * ui, (17 + i * 7) * ui, 3 * ui, 0xFF7A7F89);
+    icons = IconFont(s.dc, PX(ICON - 1));
+
+    for (i = 0; i < 6; i++)         /* drag handle */
+        FillDot(s.g, (6 + i % 2 * 4) * ui, (BAR_H / 2 - 5 + i / 2 * 5) * ui, 2 * ui, 0xFF7A7F89);
+    for (i = 0; i < dividerCount; i++) {
+        RECT line = { PX(dividers[i]), PX(8), PX(dividers[i]) + 1, PX(BAR_H - 8) };
+        void *br;
+        GdipCreateSolidFill(0xFF454A54, &br);
+        GdipFillRectangle(s.g, br, (float)line.left, (float)line.top, 1, (float)(line.bottom - line.top));
+        GdipDeleteBrush(br);
+    }
 
     for (i = 0; i < buttonCount; i++) {
         Button *b = &buttons[i];
         float cx = (b->rc.left + b->rc.right) / 2.0f, cy = (b->rc.top + b->rc.bottom) / 2.0f;
         BOOL active = b->id == B_DRAW ? drawMode : b->id == B_AUTO ? autoShape : (b->id <= T_NOTE && drawMode && b->id == (int)tool);
+        BOOL toggle = b->id == B_DRAW || b->id == B_AUTO;       /* on/off, not a tool */
+        WCHAR glyph = icons ? IconGlyph(b->id) : 0;
+        DWORD ink;
         BOOL enabled = b->id == B_UNDO ? shapeCount > 0 : b->id == B_REDO ? shapeCount < shapeTotal : TRUE;
 
         if (b->id >= B_COLOR) {
             DWORD c = COLORS[b->id - B_COLOR];
-            if (c == color) FillDot(s.g, cx, cy, 24 * ui, 0xFF5AA9FF);
-            FillDot(s.g, cx, cy, 20 * ui, c == color ? 0xFF24262B : 0xFF7A7F89);
-            FillDot(s.g, cx, cy, (c == color ? 16 : 18) * ui, 0xFF000000 | c);
+            if (c == color) FillDot(s.g, cx, cy, 18 * ui, 0xFF5AA9FF);
+            FillDot(s.g, cx, cy, 15 * ui, c == color ? 0xFF24262B : 0xFF7A7F89);
+            FillDot(s.g, cx, cy, (c == color ? 11 : 13) * ui, 0xFF000000 | c);
             continue;
         }
         if (IS_SLIDER(b->id)) {
@@ -1986,46 +2068,57 @@ static void PaintToolbar(HDC target)
                 : width * (max(MINSIZE, CurrentSize()) - MINSIZE) / (MAXSIZE - MINSIZE);
             void *br;
             GdipCreateSolidFill(0xFF5C616B, &br);
-            GdipFillRectangle(s.g, br, left, cy - 2 * ui, width, 4 * ui);
+            GdipFillRectangle(s.g, br, left, cy - 1.5f * ui, width, 3 * ui);
             GdipDeleteBrush(br);
             GdipCreateSolidFill(0xFF2F6FED, &br);
-            GdipFillRectangle(s.g, br, left, cy - 2 * ui, at, 4 * ui);
+            GdipFillRectangle(s.g, br, left, cy - 1.5f * ui, at, 3 * ui);
             GdipDeleteBrush(br);
-            FillDot(s.g, left + at, cy, (hoverId == b->id ? 17 : 15) * ui, 0xFFF2F3F5);
+            FillDot(s.g, left + at, cy, (hoverId == b->id ? 13 : 11) * ui, 0xFFF2F3F5);
             if (b->id == B_OPACITY) {
                 WCHAR text[16];
                 swprintf(text, 16, L"%d%%", CurrentOpacity());
-                DrawValue(s.dc, b, 46, text);
+                DrawValue(s.dc, b, 34, text);
             }
             continue;
         }
         if (active || (b->id == hoverId && enabled)) {
-            void *br;
-            GdipCreateSolidFill(active ? 0xFF2F6FED : 0xFF3A3E47, &br);
-            GdipFillRectangle(s.g, br, (float)b->rc.left, (float)b->rc.top,
-                              (float)(b->rc.right - b->rc.left), (float)(b->rc.bottom - b->rc.top));
-            GdipDeleteBrush(br);
+            FillRound(s.g, &b->rc, 5 * ui, active && !toggle ? 0xFF2F6FED : active ? 0xFF2C3B57 : 0xFF3A3E47);
         }
         if (b->id == B_MORE && !colorsOpen &&      /* chosen color is hidden: show it here */
             color != COLORS[COLOR_ORDER[0]] && color != COLORS[COLOR_ORDER[1]]) {
-            FillDot(s.g, cx, cy, 24 * ui, 0xFF5AA9FF);
-            FillDot(s.g, cx, cy, 20 * ui, 0xFF24262B);
-            FillDot(s.g, cx, cy, 16 * ui, 0xFF000000 | color);
+            FillDot(s.g, cx, cy, 18 * ui, 0xFF5AA9FF);
+            FillDot(s.g, cx, cy, 15 * ui, 0xFF24262B);
+            FillDot(s.g, cx, cy, 11 * ui, 0xFF000000 | color);
             continue;
         }
-        GdipTranslateWorldTransform(s.g, cx - 10 * ui, cy - 10 * ui, 0);
-        GdipScaleWorldTransform(s.g, ui * 20 / 24, ui * 20 / 24, 0);
-        PaintIcon(s.g, b->id, enabled ? 0xFFF2F3F5 : 0xFF5C616B);
-        GdipResetWorldTransform(s.g);
+        ink = !enabled ? 0x5C616B : active && toggle ? 0x7DB4FF : 0xF2F3F5;
+        if (glyph) {
+            BOOL small = b->id == B_MORE || b->id == B_SMALLER || b->id == B_BIGGER || b->id == B_EXIT;
+            HFONT tiny = small ? IconFont(s.dc, PX(ICON - 5)) : NULL;
+            HGDIOBJ old = SelectObject(s.dc, tiny ? tiny : icons);
+            RECT r = b->rc;
+            SetTextColor(s.dc, ToRef(ink));
+            SetBkMode(s.dc, TRANSPARENT);
+            DrawTextW(s.dc, &glyph, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(s.dc, old);
+            if (tiny) DeleteObject(tiny);
+            GdiFlush();
+        } else {
+            GdipTranslateWorldTransform(s.g, cx - ICON * ui / 2, cy - ICON * ui / 2, 0);
+            GdipScaleWorldTransform(s.g, ui * ICON / 24, ui * ICON / 24, 0);
+            PaintIcon(s.g, b->id, 0xFF000000 | ink);
+            GdipResetWorldTransform(s.g);
+        }
 
         if (b->id == B_BIGGER) {    /* thickness value sits right of the plus button */
             WCHAR text[16];
             if (CurrentSize()) swprintf(text, 16, L"%d px", CurrentSize());
             else wcscpy(text, L"- px");         /* Select tool with nothing selected */
-            DrawValue(s.dc, b, 52, text);
+            DrawValue(s.dc, b, 38, text);
         }
     }
     GdiFlush();
+    if (icons) DeleteObject(icons);
     BitBlt(target, 0, 0, toolbarW, toolbarH, s.dc, 0, 0, SRCCOPY);
     SurfaceFree(&s);
 }
@@ -2176,7 +2269,19 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == HK_QUIT) Command(B_EXIT);
         return 0;
     case WM_LBUTTONDOWN:
-        if (editor.hwnd) CloseEditor();     /* a click outside finishes typing */
+        if (editor.hwnd) {
+            /* Clicks fall through the transparent text box: pass them on to it.
+               A click outside finishes typing. */
+            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            RECT r;
+            ClientToScreen(hwnd, &p);
+            GetWindowRect(editor.hwnd, &r);
+            if (PtInRect(&r, p)) {
+                ScreenToClient(editor.edit, &p);
+                SetFocus(editor.edit);
+                PostMessageW(editor.edit, WM_LBUTTONDOWN, wp, MAKELPARAM(p.x, p.y));
+            } else CloseEditor();
+        }
         else if (drawMode && !busy && !MOUSE_BUSY) BeginStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_MOUSEMOVE:
