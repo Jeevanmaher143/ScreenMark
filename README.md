@@ -9,6 +9,10 @@ Needs gcc (MinGW-w64), either on PATH or in `C:\w64devkit`.
 - VS Code: `Ctrl+Shift+B` builds; **Terminal > Run Task > Run ScreenMark** builds and runs.
 - Terminal: `.\build.bat`, then `.\ScreenMark.exe`
 
+## Open with Ctrl+Shift+S
+
+Create a desktop shortcut to `ScreenMark.exe`, open its Properties, click **Shortcut key** and press Ctrl+Shift+S.
+
 ## Shortcuts
 
 | Works anywhere | |
@@ -29,4 +33,4 @@ Needs gcc (MinGW-w64), either on PATH or in `C:\w64devkit`.
 | Ctrl+S | Save screenshot |
 | Esc | Stop drawing (marks stay visible) |
 
-The screenshot covers the monitor the mouse is on.
+For a screenshot, drag over the area you want (a single click takes the whole monitor), then choose **Save** (Enter), **Copy** (Ctrl+C) or **Delete** (Delete or Esc). Drag again to pick a different area.

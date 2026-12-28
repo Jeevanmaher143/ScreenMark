@@ -115,6 +115,7 @@ static BOOL drawMode, dragging, busy, colorsOpen;
 static Button buttons[40];
 static int buttonCount, hoverId = -1, pressedId = -1;
 static float ui = 1.0f;             /* DPI scale */
+#define PX(v) ((int)((v) * ui + 0.5f))
 
 /* ------------------------------------------------------------------ */
 /* Drawing                                                              */
@@ -464,44 +465,296 @@ static BOOL WriteImage(Surface *shot, const WCHAR *path, BOOL jpg)
     return GdipSaveImageToFile(shot->image, path, jpg ? &jpeg : &png, jpg ? &p : NULL) == 0;
 }
 
-/* Capture the monitor under the mouse, add the drawing, ask where to save. */
-static void SaveScreenshot(void)
+/* ---- Area selection: the captured screen is shown frozen and dimmed ---- */
+/* After an area is picked, Save / Copy / Delete buttons wait for a decision. */
+enum { SEL_ACTIVE, SEL_SAVE, SEL_COPY, SEL_CANCEL };
+#define SEL_BUTTONS 3
+static const WCHAR *const SEL_NAMES[SEL_BUTTONS] = { L"Save", L"Copy", L"Delete" };
+static struct {
+    int state, w, h;
+    BOOL drag, picked;
+    POINT from, to;
+    RECT area, btn[SEL_BUTTONS];    /* valid once picked */
+    int hover, pressed;
+    Surface *shot, dim, back;
+    HFONT font;
+} sel;
+
+static RECT SelRect(void)
+{
+    RECT r = { min(sel.from.x, sel.to.x), min(sel.from.y, sel.to.y),
+               max(sel.from.x, sel.to.x), max(sel.from.y, sel.to.y) };
+    return r;
+}
+
+static RECT MonitorArea(int x, int y)     /* monitor at x,y in selection coordinates */
+{
+    MONITORINFO mi = { .cbSize = sizeof mi };
+    POINT pt = { x + screenX, y + screenY };
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    OffsetRect(&mi.rcMonitor, -screenX, -screenY);
+    return mi.rcMonitor;
+}
+
+/* Below the area if there is room, otherwise inside it, otherwise above it. */
+static void PlaceSelButtons(void)
+{
+    RECT a = sel.area, m = MonitorArea((a.left + a.right) / 2, (a.top + a.bottom) / 2);
+    int w = PX(84), h = PX(34), gap = PX(6), total = SEL_BUTTONS * w + (SEL_BUTTONS - 1) * gap;
+    int x = max(m.left + gap, min(a.right - total, m.right - total - gap)), y = a.bottom + PX(10), i;
+    if (y + h > m.bottom) y = a.bottom - a.top > h * 3 ? min(a.bottom, m.bottom) - h - PX(10)
+                                                      : a.top - PX(40) - h;
+    for (i = 0; i < SEL_BUTTONS; i++, x += w + gap) SetRect(&sel.btn[i], x, y, x + w, y + h);
+}
+
+static int HitSelButton(LPARAM lp)
+{
+    POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    int i;
+    if (sel.picked && !sel.drag)
+        for (i = 0; i < SEL_BUTTONS; i++) if (PtInRect(&sel.btn[i], p)) return i;
+    return -1;
+}
+
+static void PaintSelButtons(HDC dc)
+{
+    static const COLORREF fill[] = { RGB(47, 111, 237), RGB(58, 62, 71), RGB(176, 42, 48) };
+    static const COLORREF lit[] = { RGB(84, 141, 255), RGB(86, 92, 105), RGB(214, 62, 68) };
+    HGDIOBJ old = SelectObject(dc, sel.font);
+    int i;
+    SetTextColor(dc, RGB(255, 255, 255));
+    SetBkMode(dc, TRANSPARENT);
+    for (i = 0; i < SEL_BUTTONS; i++) {
+        HBRUSH b = CreateSolidBrush(i == sel.hover ? lit[i] : fill[i]);
+        FillRect(dc, &sel.btn[i], b);
+        DeleteObject(b);
+        DrawTextW(dc, SEL_NAMES[i], -1, &sel.btn[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, old);
+}
+
+static void SelLabel(HDC dc, const WCHAR *text, int x, int y, BOOL center)
+{
+    RECT r = { 0, 0, 0, 0 };
+    int w, h;
+    HGDIOBJ old = SelectObject(dc, sel.font);
+    DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_SINGLELINE);
+    w = r.right + PX(16);
+    h = r.bottom + PX(8);
+    if (center) x -= w / 2;
+    SetRect(&r, x, y, x + w, y + h);
+    FillRect(dc, &r, GetStockObject(BLACK_BRUSH));
+    SetTextColor(dc, RGB(255, 255, 255));
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+}
+
+static void PaintSelection(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps), b = sel.back.dc;
+    RECT p = ps.rcPaint;
+    int w = p.right - p.left, h = p.bottom - p.top;
+
+    BitBlt(b, p.left, p.top, w, h, sel.dim.dc, p.left, p.top, SRCCOPY);
+    if (sel.drag || sel.picked) {
+        RECT r = sel.drag ? SelRect() : sel.area, edge = r;
+        WCHAR text[40];
+        HBRUSH blue = CreateSolidBrush(RGB(90, 169, 255));
+        int i, y = r.top - PX(32);
+        BitBlt(b, r.left, r.top, r.right - r.left, r.bottom - r.top, sel.shot->dc, r.left, r.top, SRCCOPY);
+        for (i = 0; i < PX(2); i++) { InflateRect(&edge, 1, 1); FrameRect(b, &edge, blue); }
+        DeleteObject(blue);
+        swprintf(text, 40, L"%d x %d", (int)(r.right - r.left), (int)(r.bottom - r.top));
+        SelLabel(b, text, r.left, y < 0 ? r.top + PX(6) : y, FALSE);
+        if (!sel.drag) PaintSelButtons(b);
+    } else {
+        /* primary monitor starts at screen position 0,0 */
+        SelLabel(b, L"Drag to select an area   |   Click for the full screen   |   Esc to cancel",
+                 GetSystemMetrics(SM_CXSCREEN) / 2 - screenX, PX(24) - screenY, TRUE);
+    }
+    BitBlt(dc, p.left, p.top, w, h, b, p.left, p.top, SRCCOPY);
+    EndPaint(hwnd, &ps);
+}
+
+static void MoveSelection(HWND hwnd, LPARAM lp)
+{
+    RECT a = SelRect(), b, u;
+    sel.to.x = max(0, min(sel.w, GET_X_LPARAM(lp)));
+    sel.to.y = max(0, min(sel.h, GET_Y_LPARAM(lp)));
+    b = SelRect();
+    SetRect(&u, min(a.left, b.left) - PX(6), min(a.top, b.top) - PX(40),
+            max(a.right, b.right) + PX(180), max(a.bottom, b.bottom) + PX(40));
+    InvalidateRect(hwnd, &u, FALSE);
+}
+
+static LRESULT CALLBACK SelectProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+        sel.pressed = HitSelButton(lp);
+        if (sel.pressed >= 0) return 0;
+        sel.from.x = GET_X_LPARAM(lp);
+        sel.from.y = GET_Y_LPARAM(lp);
+        sel.to = sel.from;
+        sel.drag = TRUE;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (sel.drag) MoveSelection(hwnd, lp);
+        else if (HitSelButton(lp) != sel.hover) {
+            sel.hover = HitSelButton(lp);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursor(NULL, sel.hover >= 0 ? IDC_HAND : IDC_CROSS));
+        return TRUE;
+    case WM_LBUTTONUP:
+        if (sel.pressed >= 0) {
+            if (HitSelButton(lp) == sel.pressed) sel.state = SEL_SAVE + sel.pressed;
+            sel.pressed = -1;
+            return 0;
+        }
+        if (!sel.drag) return 0;
+        MoveSelection(hwnd, lp);
+        sel.drag = FALSE;
+        ReleaseCapture();
+        {
+            RECT r = SelRect();
+            if (r.right - r.left >= 5 && r.bottom - r.top >= 5) sel.area = r;
+            else if (!sel.picked) sel.area = MonitorArea(sel.from.x, sel.from.y);   /* plain click */
+        }
+        sel.picked = TRUE;
+        PlaceSelButtons();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (sel.state == SEL_ACTIVE && sel.drag) {  /* interrupted: start over */
+            sel.drag = FALSE;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) sel.state = SEL_CANCEL;
+        else if (sel.picked && !sel.drag) {
+            BOOL ctrl = GetKeyState(VK_CONTROL) < 0;
+            if (wp == VK_RETURN || (ctrl && wp == 'S')) sel.state = SEL_SAVE;
+            else if (ctrl && wp == 'C') sel.state = SEL_COPY;
+            else if (wp == VK_DELETE) sel.state = SEL_CANCEL;
+        }
+        return 0;
+    case WM_RBUTTONUP:
+    case WM_CLOSE:
+    case WM_DISPLAYCHANGE:
+        sel.state = SEL_CANCEL;
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        PaintSelection(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* Let the user pick part of "shot" (a plain click picks the whole monitor) and
+   what to do with it. Returns SEL_SAVE, SEL_COPY or SEL_CANCEL. */
+static int SelectArea(Surface *shot, RECT *out)
+{
+    WNDCLASSW wc = {0};
+    BLENDFUNCTION half = { AC_SRC_OVER, 0, 120, 0 };
+    RECT all = { 0, 0, screenW, screenH };
+    HWND hwnd = NULL;
+    MSG msg;
+
+    memset(&sel, 0, sizeof sel);
+    sel.hover = sel.pressed = -1;
+    sel.state = SEL_CANCEL;
+    sel.shot = shot;
+    sel.w = screenW;
+    sel.h = screenH;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(NULL, IDC_CROSS);
+    wc.lpfnWndProc = SelectProc;
+    wc.lpszClassName = L"ScreenMarkSelect";
+    RegisterClassW(&wc);            /* fails harmlessly after the first time */
+
+    if (SurfaceInit(&sel.dim, sel.w, sel.h, FMT_RGB32) && SurfaceInit(&sel.back, sel.w, sel.h, FMT_RGB32)) {
+        /* new surfaces are black, so blending the shot in darkens it */
+        GdiAlphaBlend(sel.dim.dc, 0, 0, sel.w, sel.h, shot->dc, 0, 0, sel.w, sel.h, half);
+        sel.font = CreateFontW(-PX(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ScreenMarkSelect", L"ScreenMark selection",
+                               WS_POPUP, screenX, screenY, sel.w, sel.h, NULL, NULL, inst, NULL);
+    }
+    if (hwnd) {
+        sel.state = SEL_ACTIVE;
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        while (sel.state == SEL_ACTIVE) {
+            if (GetMessageW(&msg, NULL, 0, 0) <= 0) {
+                PostQuitMessage((int)msg.wParam);
+                sel.state = SEL_CANCEL;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!IntersectRect(out, &sel.area, &all)) sel.state = SEL_CANCEL;
+        DestroyWindow(hwnd);
+    }
+    if (sel.font) DeleteObject(sel.font);
+    SurfaceFree(&sel.dim);
+    SurfaceFree(&sel.back);
+    return sel.state;
+}
+
+/* Put the image on the clipboard as a 24-bit bitmap, which every app can paste. */
+static BOOL CopyToClipboard(Surface *img, int w, int h)
+{
+    int stride = (w * 3 + 3) & ~3, x, y, tries;
+    HGLOBAL mem = GlobalAlloc(GHND, sizeof(BITMAPINFOHEADER) + (size_t)stride * h);
+    BITMAPINFOHEADER *bi;
+    if (!mem) return FALSE;
+    bi = GlobalLock(mem);
+    bi->biSize = sizeof *bi;
+    bi->biWidth = w;
+    bi->biHeight = h;               /* bottom-up */
+    bi->biPlanes = 1;
+    bi->biBitCount = 24;
+    bi->biSizeImage = (DWORD)stride * h;
+    GdiFlush();
+    for (y = 0; y < h; y++) {
+        const DWORD *src = img->bits + (size_t)(h - 1 - y) * w;
+        BYTE *dst = (BYTE *)(bi + 1) + (size_t)y * stride;
+        for (x = 0; x < w; x++, dst += 3) {
+            dst[0] = (BYTE)src[x];
+            dst[1] = (BYTE)(src[x] >> 8);
+            dst[2] = (BYTE)(src[x] >> 16);
+        }
+    }
+    GlobalUnlock(mem);
+    for (tries = 0; tries < 10; tries++) {      /* another app may hold it briefly */
+        if (OpenClipboard(toolbar)) {
+            BOOL ok = EmptyClipboard() && SetClipboardData(CF_DIB, mem);
+            CloseClipboard();
+            if (!ok) GlobalFree(mem);
+            return ok;
+        }
+        Sleep(30);
+    }
+    GlobalFree(mem);
+    return FALSE;
+}
+
+static void AskAndSave(Surface *shot)
 {
     WCHAR path[MAX_PATH], dir[MAX_PATH] = L"";
-    MONITORINFO mi = { .cbSize = sizeof mi };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     OPENFILENAMEW of = {0};
     SYSTEMTIME t;
-    Surface shot;
-    POINT pt;
-    HDC screen;
-    int w, h;
-    BOOL captured;
-
-    if (busy || dragging) return;
-    busy = TRUE;
-    GetCursorPos(&pt);
-    GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
-    w = mi.rcMonitor.right - mi.rcMonitor.left;
-    h = mi.rcMonitor.bottom - mi.rcMonitor.top;
-
-    if (!SurfaceInit(&shot, w, h, FMT_RGB32)) {
-        MessageBoxW(toolbar, L"Not enough memory for the screenshot.", L"ScreenMark", MB_ICONERROR);
-        busy = FALSE;
-        return;
-    }
-    ShowWindow(toolbar, SW_HIDE);
-    ShowWindow(overlay, SW_HIDE);
-    DwmFlush();
-    Sleep(80);
-    DwmFlush();
-    screen = GetDC(NULL);
-    captured = BitBlt(shot.dc, 0, 0, w, h, screen, mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY);
-    ReleaseDC(NULL, screen);
-    GdiAlphaBlend(shot.dc, 0, 0, w, h, canvas.dc,
-                  mi.rcMonitor.left - screenX, mi.rcMonitor.top - screenY, w, h, bf);
-    ShowWindow(overlay, SW_SHOWNOACTIVATE);
-    ShowWindow(toolbar, SW_SHOWNOACTIVATE);
 
     GetLocalTime(&t);
     swprintf(path, MAX_PATH, L"ScreenMark_%04d-%02d-%02d_%02d%02d%02d",
@@ -516,17 +769,67 @@ static void SaveScreenshot(void)
     of.lpstrDefExt = L"png";        /* replaced by the chosen filter's extension */
     of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
 
-    if (!captured) {
-        MessageBoxW(toolbar, L"Could not capture the screen.", L"ScreenMark", MB_ICONERROR);
-    } else if (GetSaveFileNameW(&of)) {
+    if (GetSaveFileNameW(&of)) {
         const WCHAR *ext = wcsrchr(path, L'.');
         BOOL jpg = ext && (!_wcsicmp(ext, L".jpg") || !_wcsicmp(ext, L".jpeg"));
-        if (!WriteImage(&shot, path, jpg))
+        if (!WriteImage(shot, path, jpg))
             MessageBoxW(toolbar, L"Could not save the image to that location.", L"ScreenMark", MB_ICONERROR);
     }
+}
+
+/* Capture the screen with the drawing, let the user pick an area, then save or copy it. */
+static void SaveScreenshot(void)
+{
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    HWND active = GetForegroundWindow();
+    const WCHAR *error = NULL;
+    Surface shot, crop;
+    RECT r;
+    HDC screen;
+    int choice;
+    BOOL cropped = FALSE, save = FALSE;
+
+    if (busy || dragging) return;
+    busy = TRUE;
+    if (!SurfaceInit(&shot, screenW, screenH, FMT_RGB32)) {
+        MessageBoxW(toolbar, L"Not enough memory for the screenshot.", L"ScreenMark", MB_ICONERROR);
+        busy = FALSE;
+        return;
+    }
+    ShowWindow(toolbar, SW_HIDE);
+    ShowWindow(overlay, SW_HIDE);
+    DwmFlush();
+    Sleep(80);
+    DwmFlush();
+    screen = GetDC(NULL);
+    if (!BitBlt(shot.dc, 0, 0, screenW, screenH, screen, screenX, screenY, SRCCOPY))
+        error = L"Could not capture the screen.";
+    ReleaseDC(NULL, screen);
+
+    if (!error) {
+        GdiAlphaBlend(shot.dc, 0, 0, screenW, screenH, canvas.dc, 0, 0, screenW, screenH, bf);
+        choice = SelectArea(&shot, &r);
+        save = choice == SEL_SAVE;
+        if (choice != SEL_CANCEL) {
+            cropped = SurfaceInit(&crop, r.right - r.left, r.bottom - r.top, FMT_RGB32);
+            if (cropped) BitBlt(crop.dc, 0, 0, r.right - r.left, r.bottom - r.top, shot.dc, r.left, r.top, SRCCOPY);
+            else error = L"Not enough memory for the screenshot.";
+        }
+    }
     SurfaceFree(&shot);
+    ShowWindow(overlay, SW_SHOWNOACTIVATE);
+    ShowWindow(toolbar, SW_SHOWNOACTIVATE);
+
+    if (error) MessageBoxW(toolbar, error, L"ScreenMark", MB_ICONERROR);
+    if (cropped) {
+        if (save) AskAndSave(&crop);
+        else if (!CopyToClipboard(&crop, r.right - r.left, r.bottom - r.top))
+            MessageBoxW(toolbar, L"Could not copy the screenshot.", L"ScreenMark", MB_ICONERROR);
+        SurfaceFree(&crop);
+    }
     busy = FALSE;
     if (drawMode) SetForegroundWindow(overlay);
+    else if (IsWindow(active)) SetForegroundWindow(active);
 }
 
 static void Command(int id)
@@ -574,7 +877,6 @@ static void KeyDown(WPARAM key)
 /* ------------------------------------------------------------------ */
 /* Toolbar                                                              */
 /* ------------------------------------------------------------------ */
-#define PX(v) ((int)((v) * ui + 0.5f))
 
 static int toolbarW, toolbarH;
 
@@ -614,7 +916,7 @@ static void LayoutToolbar(void)
     AddButton(&x, B_UNDO, 36, L"Undo (Ctrl+Z)");
     AddButton(&x, B_REDO, 36, L"Redo (Ctrl+Y)");
     AddButton(&x, B_CLEAR, 36, L"Clear everything (Delete or Ctrl+Alt+C)");
-    AddButton(&x, B_SAVE, 36, L"Save screenshot (Ctrl+S or Ctrl+Alt+S)");
+    AddButton(&x, B_SAVE, 36, L"Screenshot: select an area (Ctrl+S or Ctrl+Alt+S)");
     x += 8;
     AddButton(&x, B_EXIT, 36, L"Exit (Ctrl+Alt+Q)");
     toolbarW = PX(x + 4);
@@ -928,7 +1230,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     once = CreateMutexW(NULL, FALSE, L"ScreenMark_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(NULL, L"ScreenMark is already running.", L"ScreenMark", MB_ICONINFORMATION);
+        /* already open: just bring its toolbar back to the top */
+        HWND bar = FindWindowW(L"ScreenMarkToolbar", NULL);
+        if (bar) SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     }
     EnableDpiAwareness();
