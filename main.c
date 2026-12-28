@@ -26,11 +26,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 /* ------------------------------------------------------------------ */
 /* GDI+ flat API (declared here because gdiplus.h targets C++)          */
 /* ------------------------------------------------------------------ */
 typedef struct { float X, Y; } PointF;
+typedef struct { float X, Y, W, H; } RectF;
 typedef struct { UINT32 version; void *callback; BOOL noThread, noCodecs; } GdipStartup;
 typedef struct { GUID guid; ULONG count; ULONG type; void *value; } EncParam;
 typedef struct { UINT count; EncParam param[1]; } EncParams;
@@ -62,6 +64,14 @@ int WINAPI GdipFillRectangle(void *g, void *brush, float x, float y, float w, fl
 int WINAPI GdipFillEllipse(void *g, void *brush, float x, float y, float w, float h);
 int WINAPI GdipDrawPolygon(void *g, void *pen, const PointF *pts, int n);
 int WINAPI GdipFillPolygon(void *g, void *brush, const PointF *pts, int n, int mode);
+int WINAPI GdipCreateFontFamilyFromName(const WCHAR *name, void *fonts, void **family);
+int WINAPI GdipDeleteFontFamily(void *family);
+int WINAPI GdipCreateFont(void *family, float em, int style, int unit, void **font);
+int WINAPI GdipDeleteFont(void *font);
+int WINAPI GdipSetTextRenderingHint(void *g, int hint);
+int WINAPI GdipDrawString(void *g, const WCHAR *s, int n, void *font, const RectF *box, void *format, void *brush);
+int WINAPI GdipMeasureString(void *g, const WCHAR *s, int n, void *font, const RectF *box, void *format,
+                             RectF *used, int *chars, int *lines);
 int WINAPI GdipSaveImageToFile(void *img, const WCHAR *file, const CLSID *enc, const EncParams *p);
 
 #define FMT_PARGB 0x000E200B
@@ -71,14 +81,17 @@ int WINAPI GdipSaveImageToFile(void *img, const WCHAR *file, const CLSID *enc, c
 /* State                                                                */
 /* ------------------------------------------------------------------ */
 typedef enum { T_PEN, T_HIGHLIGHT, T_RECT, T_ELLIPSE, T_ARROW, T_ERASER, T_SELECT,
+               T_TEXT, T_NOTE,
                T_CLEAR, T_POLY, T_LINE } Tool;      /* this row has no toolbar button */
 
 typedef struct {
     Tool tool;
     DWORD color;    /* 0xRRGGBB */
     float size;
+    int opacity;    /* percent, highlighter only */
     PointF *pts;
     int n, cap;
+    WCHAR *text;    /* text and notes only; pts holds two corners of the box */
     int replaces;   /* 0, or 1 + index of the older shape this one replaces */
 } Shape;
 
@@ -90,15 +103,18 @@ typedef struct {    /* 32-bit surface usable from both GDI and GDI+ */
 } Surface;
 
 enum { HK_TOGGLE = 1, HK_SAVE, HK_CLEAR, HK_QUIT };
-enum { B_DRAW = 100, B_UNDO, B_REDO, B_CLEAR, B_SMALLER, B_BIGGER, B_SAVE, B_EXIT, B_MORE, B_SLIDER, B_AUTO, B_COLOR = 200 };
+enum { B_DRAW = 100, B_UNDO, B_REDO, B_CLEAR, B_SMALLER, B_BIGGER, B_SAVE, B_EXIT, B_MORE, B_SLIDER, B_OPACITY, B_AUTO, B_COLOR = 200 };
 
 static const DWORD COLORS[] = { 0xFF3B30, 0xFF9500, 0xFFE600, 0x34C759, 0x0A84FF, 0xAF52DE, 0xFFFFFF, 0x000000 };
 #define NCOLORS ((int)(sizeof COLORS / sizeof *COLORS))
 /* Toolbar order: the first two (black, red) always show, the rest when expanded. */
 static const int COLOR_ORDER[NCOLORS] = { 7, 0, 1, 2, 3, 4, 5, 6 };
 #define NDEFAULT 2
+#define IS_SLIDER(id) ((id) == B_SLIDER || (id) == B_OPACITY)
 #define MINSIZE 1
 #define MAXSIZE 60
+#define MINOPACITY 10
+#define MAXOPACITY 90
 
 typedef struct { int id; RECT rc; const WCHAR *tip; } Button;
 
@@ -113,11 +129,24 @@ static int shapeCount, shapeTotal, shapeCap;  /* [count,total) can be redone */
 static Tool tool = T_PEN;
 static DWORD color = 0xFF3B30;
 /* Thickness in real screen pixels, remembered per tool (same order as Tool). */
-static int sizes[] = { 4, 22, 4, 4, 4, 26, 1, 1, 1, 1 };
+static int sizes[] = { 4, 22, 4, 4, 4, 26, 1, 24, 18, 1, 1, 1 };
+static int opacity = 40;            /* highlighter opacity in percent */
+static BOOL opacityOpen;            /* opacity slider is in the toolbar */
 static BOOL drawMode, dragging, busy, colorsOpen, autoShape = TRUE;
 static int selected = -1;           /* shape showing handles, or -1 */
 static int editing = -1;            /* handle being dragged, or -1 */
 #define MOUSE_BUSY (dragging || editing >= 0)
+#define IS_TEXT(t) ((t) == T_TEXT || (t) == T_NOTE)
+
+static struct {                     /* open while the user types */
+    HWND hwnd, edit;
+    Tool type;
+    int index;                      /* shape being changed, or -1 for a new one */
+    DWORD color;
+    int size, x, y, w, minH;
+    HFONT font;
+    HBRUSH paper;
+} editor;
 
 static Button buttons[40];
 static int buttonCount, hoverId = -1, pressedId = -1;
@@ -181,14 +210,74 @@ static void DrawArrow(void *g, void *pen, void *brush, PointF a, PointF b, float
     GdipFillPolygon(g, brush, tri, 3, 0);
 }
 
+/* Notes use a pale version of their color as paper. */
+static DWORD NotePaper(DWORD c)
+{
+    DWORD r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    return (255 - (255 - r) * 35 / 100) << 16 | (255 - (255 - g) * 35 / 100) << 8 | (255 - (255 - b) * 35 / 100);
+}
+
+static void *TextFont(const Shape *s)
+{
+    void *family = NULL, *font = NULL;
+    GdipCreateFontFamilyFromName(L"Segoe UI", NULL, &family);
+    GdipCreateFont(family, s->size, 0, 2, &font);
+    GdipDeleteFontFamily(family);
+    return font;
+}
+
+static RectF MeasureText(const Shape *s, float width)
+{
+    RectF box = { 0, 0, width, 100000 }, used = { 0, 0, 0, 0 };
+    void *font = TextFont(s);
+    GdipSetTextRenderingHint(canvas.g, 4);
+    GdipMeasureString(canvas.g, s->text, -1, font, &box, NULL, &used, NULL, NULL);
+    GdipDeleteFont(font);
+    return used;
+}
+
+/* Set the box height from the text; "tight" also trims the width. */
+static void FitText(Shape *s, BOOL tight)
+{
+    RectF used = MeasureText(s, s->pts[1].X - s->pts[0].X);
+    if (tight) s->pts[1].X = s->pts[0].X + min(s->pts[1].X - s->pts[0].X, ceilf(used.W + s->size * 0.2f));
+    s->pts[1].Y = s->pts[0].Y + ceilf(MeasureText(s, s->pts[1].X - s->pts[0].X).H) + 1;
+}
+
+static void DrawTextShape(void *g, const Shape *s)
+{
+    RectF box = { s->pts[0].X, s->pts[0].Y, s->pts[1].X - s->pts[0].X, s->pts[1].Y - s->pts[0].Y };
+    void *brush = NULL, *pen = NULL, *font = TextFont(s);
+    DWORD ink = s->color;
+    GdipSetCompositingMode(g, 0);
+    GdipSetSmoothingMode(g, 4);
+    GdipSetTextRenderingHint(g, 4);
+    if (s->tool == T_NOTE) {
+        GdipCreateSolidFill(0xFF000000 | NotePaper(s->color), &brush);
+        GdipFillRectangle(g, brush, box.X, box.Y, box.W, box.H);
+        GdipDeleteBrush(brush);
+        GdipCreatePen1(0x50000000, 1, 2, &pen);
+        GdipDrawRectangle(g, pen, box.X, box.Y, box.W, box.H);
+        GdipDeletePen(pen);
+        box.X += 10 * ui; box.Y += 10 * ui;
+        box.W = max(1, box.W - 20 * ui); box.H = max(1, box.H - 20 * ui);
+        ink = 0x202020;
+    }
+    GdipCreateSolidFill(0xFF000000 | ink, &brush);
+    GdipDrawString(g, s->text, -1, font, &box, NULL, brush);
+    GdipDeleteBrush(brush);
+    GdipDeleteFont(font);
+}
+
 static void DrawShape(void *g, const Shape *s)
 {
     void *pen = NULL, *brush = NULL;
     float w = StrokeWidth(s), x, y, cx, cy;
-    DWORD argb = s->color | (s->tool == T_HIGHLIGHT ? 0x60000000 : 0xFF000000);
+    DWORD argb = s->color | (s->tool == T_HIGHLIGHT ? (DWORD)(s->opacity * 255 / 100) << 24 : 0xFF000000);
 
     if (s->tool == T_CLEAR) { GdipGraphicsClear(g, 0); return; }
     if (s->n < 1) return;
+    if (IS_TEXT(s->tool)) { DrawTextShape(g, s); return; }
 
     if (s->tool == T_ERASER) {      /* overwrite pixels with "nothing" */
         argb = 0;
@@ -227,6 +316,7 @@ static void DrawShape(void *g, const Shape *s)
 }
 
 static void DrawSelection(void *g);
+static void RefreshToolbar(void);
 
 /* Index of the newest version of shape i. */
 static int Resolve(int i)
@@ -326,7 +416,11 @@ static BOOL AddPoint(Shape *s, float x, float y)
 static Shape *NewShape(Tool t)
 {
     Shape *s;
-    while (shapeTotal > shapeCount) free(shapes[--shapeTotal].pts);
+    while (shapeTotal > shapeCount) {
+        shapeTotal--;
+        free(shapes[shapeTotal].pts);
+        free(shapes[shapeTotal].text);
+    }
     if (shapeCount == shapeCap) {
         int cap = shapeCap ? shapeCap * 2 : 64;
         s = realloc(shapes, cap * sizeof *s);
@@ -339,17 +433,18 @@ static Shape *NewShape(Tool t)
     s->tool = t;
     s->color = color;
     s->size = (float)sizes[t];
+    s->opacity = opacity;
     return s;
 }
 
 static void Undo(void)
 {
-    if (!MOUSE_BUSY && shapeCount > 0) { shapeCount--; if (tool != T_SELECT) selected = -1; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
+    if (!MOUSE_BUSY && shapeCount > 0) { shapeCount--; if (tool != T_SELECT) selected = -1; RenderAll(); RefreshToolbar(); }
 }
 
 static void Redo(void)
 {
-    if (!MOUSE_BUSY && shapeCount < shapeTotal) { shapeCount++; RenderAll(); InvalidateRect(toolbar, NULL, FALSE); }
+    if (!MOUSE_BUSY && shapeCount < shapeTotal) { shapeCount++; RenderAll(); RefreshToolbar(); }
 }
 
 static void ClearAll(void)
@@ -359,7 +454,7 @@ static void ClearAll(void)
     selected = -1;
     shapeTotal = ++shapeCount;
     RenderAll();
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
 }
 
 static void GrowRect(RECT *r, PointF p, float pad)
@@ -373,6 +468,10 @@ static void GrowRect(RECT *r, PointF p, float pad)
 static const RECT EMPTY = { 0x7FFFFFF, 0x7FFFFFF, -0x7FFFFFF, -0x7FFFFFF };
 
 static BOOL BeginEdit(int x, int y);
+static void OpenEditor(int index, int x, int y);
+static void CloseEditor(void);
+static void StyleEditor(void);
+static RECT MonitorArea(int x, int y);
 
 static void BeginStroke(int x, int y)
 {
@@ -380,6 +479,7 @@ static void BeginStroke(int x, int y)
     Shape *s;
     if (BeginEdit(x, y)) return;
     if (selected >= 0) { selected = -1; Present(NULL); }
+    if (IS_TEXT(tool)) { OpenEditor(-1, x, y); return; }
     s = NewShape(tool);
     if (!s || !AddPoint(s, (float)x, (float)y)) return;
     dragging = TRUE;
@@ -610,6 +710,7 @@ static int Recognize(const PointF *pts, int n, PointF *out, Tool *type)
 enum { H_MOVE = 8, H_START, H_END };        /* 0-7: box handles, clockwise from top left */
 static const int HX[8] = { -1, 0, 1, 1, 1, 0, -1, -1 }, HY[8] = { -1, -1, -1, 0, 1, 1, 1, 0 };
 static int editSource, editEntry;
+static BOOL editOpens;              /* a click without dragging opens the text */
 static PointF editFrom;
 
 static BOOL HasSelection(void)
@@ -620,12 +721,14 @@ static BOOL HasSelection(void)
     return shapes[Resolve(selected)].n > 0;
 }
 
+static float HalfLine(const Shape *s) { return IS_TEXT(s->tool) ? 0 : s->size / 2; }
+
 static BOOL HasEnds(const Shape *s) { return s->tool == T_LINE || s->tool == T_ARROW; }
 
 /* Center of a handle; box handles sit a little outside the shape. */
 static PointF HandlePos(const Shape *s, int k)
 {
-    float l, t, r, b, pad = s->size / 2 + 8 * ui;
+    float l, t, r, b, pad = HalfLine(s) + 8 * ui;
     PointF p;
     if (k >= H_START) return s->pts[k - H_START];
     Bounds(s->pts, s->n, &l, &t, &r, &b);
@@ -684,9 +787,10 @@ static float ShapeDist(const Shape *s, PointF p)
     int i;
     if (s->n == 1) return Dist(p, s->pts[0]);
     Bounds(s->pts, s->n, &l, &t, &r, &b);
-    if (s->tool == T_RECT || s->tool == T_ELLIPSE) {
+    if (IS_TEXT(s->tool) && p.X >= l && p.X <= r && p.Y >= t && p.Y <= b) return 0;
+    if (s->tool == T_RECT || s->tool == T_ELLIPSE || IS_TEXT(s->tool)) {
         PointF prev = { l, t }, c;
-        int sides = s->tool == T_RECT ? 4 : 48;
+        int sides = s->tool == T_ELLIPSE ? 48 : 4;
         if (sides == 48) { prev.X = r; prev.Y = (t + b) / 2; }
         for (i = 1; i <= sides; i++) {
             if (sides == 4) {
@@ -718,7 +822,7 @@ static int FindShape(PointF p)
             s = &shapes[Resolve(i)];
             if (s->n < 1) continue;
             if (!pass) {
-                if (ShapeDist(s, p) <= s->size / 2 + 6 * ui) return i;
+                if (ShapeDist(s, p) <= HalfLine(s) + 6 * ui) return i;
             } else if (s->tool == T_RECT || s->tool == T_ELLIPSE || s->tool == T_POLY) {
                 Bounds(s->pts, s->n, &l, &t, &r, &b);
                 if (p.X >= l && p.X <= r && p.Y >= t && p.Y <= b) return i;
@@ -741,8 +845,11 @@ static Shape *CloneSelected(void)
     if (!s) { free(pts); return NULL; }
     s->color = src.color;
     s->size = src.size;
+    s->opacity = src.opacity;
     s->pts = pts;
     s->n = s->cap = src.n;
+    s->text = src.text ? _wcsdup(src.text) : NULL;
+    if (src.text && !s->text) { free(pts); memset(s, 0, sizeof *s); return NULL; }
     s->replaces = selected + 1;
     shapeTotal = ++shapeCount;
     return s;
@@ -754,9 +861,13 @@ static Shape *CloneSelected(void)
 static int MoveTarget(PointF p)
 {
     if (tool == T_SELECT || GetKeyState(VK_CONTROL) < 0) return FindShape(p);
+    if (IS_TEXT(tool)) {            /* these tools can grab any text or note */
+        int i = FindShape(p);
+        if (i >= 0 && IS_TEXT(shapes[i].tool)) return i;
+    }
     if (HasSelection()) {
         const Shape *s = &shapes[Resolve(selected)];
-        if (ShapeDist(s, p) <= s->size / 2 + 6 * ui) return selected;
+        if (ShapeDist(s, p) <= HalfLine(s) + 6 * ui) return selected;
     }
     return -1;
 }
@@ -769,10 +880,11 @@ static BOOL BeginEdit(int x, int y)
     if (k < 0) {
         int hit = MoveTarget(p);
         if (hit >= 0) k = H_MOVE;
+        editOpens = hit >= 0 && IS_TEXT(shapes[hit].tool) && (IS_TEXT(tool) || hit == selected);
         if (hit >= 0 || tool == T_SELECT) {
             selected = hit;
             Present(NULL);
-            InvalidateRect(toolbar, NULL, FALSE);
+            RefreshToolbar();
         }
     }
     if (k < 0) return tool == T_SELECT;
@@ -792,7 +904,7 @@ static void MoveEdit(int x, int y)
     int i;
 
     if (editEntry < 0) {
-        if (fabsf(dx) < 2 && fabsf(dy) < 2) return;     /* just a click */
+        if (fabsf(dx) < 3 && fabsf(dy) < 3) return;     /* just a click */
         if (!CloneSelected()) return;
         editEntry = shapeCount - 1;
     }
@@ -818,11 +930,23 @@ static void MoveEdit(int x, int y)
         } else if (h >= 1) {
             sy = max(4, h + hy * dy) / h;
         }
+        if (s->tool == T_TEXT && !hx) sy = 1;   /* text height follows its width */
+        if (s->tool == T_TEXT && hx && hy) {
+            sx = sy = max(sx, 8 / src->size);
+            s->size = src->size * sx;
+        }
         ax = hx < 0 ? r : l;        /* the opposite side stays where it is */
         ay = hy < 0 ? b : t;
         for (i = 0; i < s->n; i++) {
             s->pts[i].X = ax + (src->pts[i].X - ax) * sx;
             s->pts[i].Y = ay + (src->pts[i].Y - ay) * sy;
+        }
+        if (s->tool == T_TEXT && !hy) {         /* side handle: wrap to the new width */
+            if (s->pts[1].X - s->pts[0].X < s->size * 2) {
+                if (hx < 0) s->pts[0].X = s->pts[1].X - s->size * 2;
+                else s->pts[1].X = s->pts[0].X + s->size * 2;
+            }
+            FitText(s, FALSE);
         }
     }
     RenderAll();
@@ -830,13 +954,16 @@ static void MoveEdit(int x, int y)
 
 static void EndEdit(void)
 {
+    BOOL open = editing == H_MOVE && editEntry < 0 && editOpens;
     editing = -1;
-    InvalidateRect(toolbar, NULL, FALSE);
+    if (open) { OpenEditor(selected, 0, 0); return; }
+    RefreshToolbar();
 }
 
 /* Thickness shown in the toolbar: the current tool's, or the selected shape's. */
 static int CurrentSize(void)
 {
+    if (editor.hwnd) return editor.size;
     if (tool != T_SELECT) return sizes[tool];
     return HasSelection() ? (int)shapes[Resolve(selected)].size : 0;
 }
@@ -844,8 +971,14 @@ static int CurrentSize(void)
 static void SetSize(int v)
 {
     static int entry = -1;          /* one slider drag = one undo step */
-    v = max(MINSIZE, min(MAXSIZE, v));
-    if (tool != T_SELECT) {
+    BOOL text = editor.hwnd || IS_TEXT(tool) ||
+                (tool == T_SELECT && HasSelection() && IS_TEXT(shapes[Resolve(selected)].tool));
+    v = max(text ? 8 : MINSIZE, min(MAXSIZE, v));       /* smaller letters are unreadable */
+    if (editor.hwnd) {
+        editor.size = v;
+        if (IS_TEXT(tool)) sizes[tool] = v;
+        StyleEditor();
+    } else if (tool != T_SELECT) {
         sizes[tool] = v;
     } else if (HasSelection() && v != CurrentSize()) {
         if (entry < 0 || entry != shapeCount - 1 || shapeTotal != shapeCount ||
@@ -853,10 +986,47 @@ static void SetSize(int v)
             if (!CloneSelected()) return;
             entry = shapeCount - 1;
         }
+        if (shapes[entry].tool == T_TEXT) {
+            Shape *s = &shapes[entry];
+            s->pts[1].X = s->pts[0].X + (s->pts[1].X - s->pts[0].X) * v / s->size;
+            s->size = (float)v;
+            FitText(s, FALSE);
+        }
         shapes[entry].size = (float)v;
         RenderAll();
     }
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
+}
+
+/* Is the highlighter (or a selected highlighter mark) being adjusted? */
+static BOOL OpacityShown(void)
+{
+    return tool == T_HIGHLIGHT ||
+           (tool == T_SELECT && HasSelection() && shapes[Resolve(selected)].tool == T_HIGHLIGHT);
+}
+
+static int CurrentOpacity(void)
+{
+    return tool == T_SELECT && HasSelection() ? shapes[Resolve(selected)].opacity : opacity;
+}
+
+static void SetOpacity(int v)
+{
+    static int entry = -1;          /* one slider drag = one undo step */
+    if (!OpacityShown()) return;
+    v = max(MINOPACITY, min(MAXOPACITY, v));
+    if (tool == T_HIGHLIGHT) {
+        opacity = v;
+    } else if (v != CurrentOpacity()) {
+        if (entry < 0 || entry != shapeCount - 1 || shapeTotal != shapeCount ||
+            shapes[entry].replaces != selected + 1) {
+            if (!CloneSelected()) return;
+            entry = shapeCount - 1;
+        }
+        shapes[entry].opacity = v;
+        RenderAll();
+    }
+    RefreshToolbar();
 }
 
 static void DeleteSelected(void)
@@ -866,7 +1036,7 @@ static void DeleteSelected(void)
     s->n = 0;
     selected = -1;
     RenderAll();
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
 }
 
 static void EndStroke(void)
@@ -899,7 +1069,209 @@ static void EndStroke(void)
         }
     }
     Present(NULL);
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
+}
+
+/* ------------------------------------------------------------------ */
+/* Text and notes: typed in a small edit window, then drawn as a shape  */
+/* ------------------------------------------------------------------ */
+#define EDIT_DONE (WM_APP + 1)
+#define NOTE_PAD (10 * ui)
+
+static WNDPROC plainEdit;
+
+static COLORREF ToRef(DWORD c) { return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255); }
+
+static DWORD EditorPaper(void)
+{
+    DWORD c = editor.color;
+    if (editor.type == T_NOTE) return NotePaper(c);
+    /* light text needs a dark box to be readable while typing */
+    return ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255) > 1700 ? 0x24262B : 0xFFFFFF;
+}
+
+/* Grow the window with the text. */
+static void GrowEditor(void)
+{
+    RECT m = MonitorArea(editor.x, editor.y);
+    int pad = editor.type == T_NOTE ? PX(10) : PX(5);
+    int lines = (int)SendMessageW(editor.edit, EM_GETLINECOUNT, 0, 0), h;
+    TEXTMETRICW tm;
+    HDC dc = GetDC(editor.edit);
+    HGDIOBJ old = SelectObject(dc, editor.font);
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(editor.edit, dc);
+    h = max(editor.minH, lines * tm.tmHeight + 2 * pad + 4);
+    h = min(h, m.bottom - m.top - PX(20));
+    if (editor.y + h > m.bottom) editor.y = m.bottom - h;
+    SetWindowPos(editor.hwnd, NULL, editor.x + screenX, editor.y + screenY, editor.w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    MoveWindow(editor.edit, pad, pad, editor.w - 2 * pad, h - 2 * pad, TRUE);
+    InvalidateRect(editor.hwnd, NULL, TRUE);
+}
+
+/* Apply the current color and size to the open editor. */
+static void StyleEditor(void)
+{
+    HFONT old = editor.font;
+    HBRUSH oldPaper = editor.paper;
+    editor.font = CreateFontW(-editor.size, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    editor.paper = CreateSolidBrush(ToRef(EditorPaper()));
+    SendMessageW(editor.edit, WM_SETFONT, (WPARAM)editor.font, TRUE);
+    if (old) DeleteObject(old);
+    if (oldPaper) DeleteObject(oldPaper);
+    GrowEditor();
+}
+
+/* Store the typed text as a shape (or as a new version of the edited one). */
+static void CloseEditor(void)
+{
+    HWND hwnd = editor.hwnd;
+    WCHAR *text;
+    RECT r;
+    Shape *s = NULL;
+    int len, i;
+    BOOL blank = TRUE;
+
+    if (!hwnd) return;
+    len = GetWindowTextLengthW(editor.edit);
+    text = calloc(len + 1, sizeof *text);
+    if (text) GetWindowTextW(editor.edit, text, len + 1);
+    for (i = 0; text && i < len; i++) if (!iswspace(text[i])) blank = FALSE;
+    GetWindowRect(hwnd, &r);
+    editor.hwnd = NULL;             /* from here on nobody uses the editor */
+
+    if (editor.index >= 0) {
+        const Shape *was;
+        selected = editor.index;
+        was = HasSelection() ? &shapes[Resolve(selected)] : NULL;
+        if (was && text && (wcscmp(was->text, text) || was->color != editor.color || (int)was->size != editor.size))
+            s = CloneSelected();
+        if (s && blank) { s->n = 0; selected = -1; }
+    } else if (!blank) {
+        s = NewShape(editor.type);
+        if (s && AddPoint(s, (float)editor.x, (float)editor.y) &&
+            AddPoint(s, (float)(editor.x + editor.w), (float)(editor.y + r.bottom - r.top))) {
+            shapeTotal = ++shapeCount;
+            selected = shapeCount - 1;
+        } else s = NULL;
+    }
+    if (s) {
+        free(s->text);
+        s->text = text;
+        text = NULL;
+        s->color = editor.color;
+        s->size = (float)editor.size;
+        if (!blank) {
+            if (s->tool == T_TEXT) {
+                s->pts[1].X = max(s->pts[1].X, s->pts[0].X + editor.w);
+                FitText(s, TRUE);
+            } else {                /* a note is never shorter than its text */
+                float h = MeasureText(s, s->pts[1].X - s->pts[0].X - 2 * NOTE_PAD).H + 2 * NOTE_PAD;
+                s->pts[1].Y = max(s->pts[1].Y, s->pts[0].Y + h);
+            }
+        }
+    }
+    free(text);
+    DestroyWindow(hwnd);
+    DeleteObject(editor.font);
+    DeleteObject(editor.paper);
+    memset(&editor, 0, sizeof editor);
+    RenderAll();
+    if (drawMode) { SetForegroundWindow(overlay); SetFocus(overlay); }
+    RefreshToolbar();
+}
+
+static LRESULT CALLBACK EditKeys(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    BOOL ctrl = GetKeyState(VK_CONTROL) < 0;
+    if (msg == WM_KEYDOWN && (wp == VK_ESCAPE || (wp == VK_RETURN && ctrl))) {
+        PostMessageW(GetParent(hwnd), EDIT_DONE, 0, 0);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == 'A' && ctrl) { SendMessageW(hwnd, EM_SETSEL, 0, -1); return 0; }
+    if (msg == WM_CHAR && (wp == 27 || wp == 1 || (wp == 10 && ctrl))) return 0;
+    return CallWindowProcW(plainEdit, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_COMMAND:
+        if (HIWORD(wp) == EN_CHANGE && editor.hwnd) GrowEditor();
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, editor.type == T_NOTE ? RGB(32, 32, 32) : ToRef(editor.color));
+        SetBkColor((HDC)wp, ToRef(EditorPaper()));
+        return (LRESULT)editor.paper;
+    case WM_ERASEBKGND: {
+        RECT r;
+        HBRUSH blue = CreateSolidBrush(RGB(47, 111, 237));
+        GetClientRect(hwnd, &r);
+        FillRect((HDC)wp, &r, blue);
+        InflateRect(&r, -PX(2), -PX(2));
+        FillRect((HDC)wp, &r, editor.paper ? editor.paper : GetStockObject(WHITE_BRUSH));
+        DeleteObject(blue);
+        return 1; }
+    case WM_SETFOCUS:
+        SetFocus(editor.edit);
+        return 0;
+    case EDIT_DONE:
+    case WM_CLOSE:
+        CloseEditor();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* index -1 = new text at x,y; otherwise change an existing text or note. */
+static void OpenEditor(int index, int x, int y)
+{
+    WNDCLASSW wc = {0};
+    RECT m = MonitorArea(x, y);
+    const WCHAR *text = L"";
+
+    CloseEditor();
+    memset(&editor, 0, sizeof editor);
+    editor.index = index;
+    if (index >= 0) {
+        const Shape *s = &shapes[Resolve(index)];
+        editor.type = s->tool;
+        editor.color = s->color;
+        editor.size = (int)s->size;
+        editor.x = (int)s->pts[0].X;
+        editor.y = (int)s->pts[0].Y;
+        editor.w = max((int)(s->pts[1].X - s->pts[0].X), PX(s->tool == T_NOTE ? 80 : 240));
+        editor.minH = s->tool == T_NOTE ? (int)(s->pts[1].Y - s->pts[0].Y) : 0;
+        text = s->text;
+    } else {
+        editor.type = tool;
+        editor.color = tool == T_NOTE ? 0xFFE600 : color;
+        editor.size = sizes[tool];
+        editor.w = PX(tool == T_NOTE ? 260 : 360);
+        editor.minH = tool == T_NOTE ? PX(170) : 0;
+        editor.x = max(m.left, min(x, m.right - editor.w));
+        editor.y = y;
+    }
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.lpfnWndProc = EditorProc;
+    wc.lpszClassName = L"ScreenMarkEditor";
+    RegisterClassW(&wc);            /* fails harmlessly after the first time */
+    editor.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ScreenMarkEditor", L"ScreenMark text",
+                                  WS_POPUP | WS_CLIPCHILDREN, editor.x + screenX, editor.y + screenY,
+                                  editor.w, PX(40), overlay, NULL, inst, NULL);
+    if (!editor.hwnd) return;
+    editor.edit = CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                  0, 0, 10, 10, editor.hwnd, NULL, inst, NULL);
+    plainEdit = (WNDPROC)SetWindowLongPtrW(editor.edit, GWLP_WNDPROC, (LONG_PTR)EditKeys);
+    StyleEditor();
+    SendMessageW(editor.edit, EM_SETSEL, wcslen(text), wcslen(text));
+    ShowWindow(editor.hwnd, SW_SHOW);
+    SetForegroundWindow(editor.hwnd);
+    SetFocus(editor.edit);
+    RefreshToolbar();
 }
 
 /* ------------------------------------------------------------------ */
@@ -909,6 +1281,7 @@ static void SetDrawMode(BOOL on)
 {
     LONG_PTR ex = GetWindowLongPtr(overlay, GWL_EXSTYLE);
     if (MOUSE_BUSY) ReleaseCapture();
+    CloseEditor();
     if (on && !drawMode) previousWindow = GetForegroundWindow();
     drawMode = on;
     SetWindowLongPtr(overlay, GWL_EXSTYLE, on ? ex & ~(LONG_PTR)WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
@@ -917,7 +1290,7 @@ static void SetDrawMode(BOOL on)
     Present(NULL);
     if (on) SetForegroundWindow(overlay);
     else if (GetForegroundWindow() == overlay && IsWindow(previousWindow)) SetForegroundWindow(previousWindow);
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
 }
 
 static void SelectTool(Tool t)
@@ -926,13 +1299,21 @@ static void SelectTool(Tool t)
     tool = t;
     if (t != T_SELECT && selected >= 0) { selected = -1; Present(NULL); }
     if (!drawMode) SetDrawMode(TRUE);
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
 }
 
 static void ShowColors(BOOL open);
 
 static void SelectColor(int i)
 {
+    if (editor.hwnd) {              /* color of the text being typed, or of the note paper */
+        editor.color = COLORS[i];
+        if (editor.type == T_TEXT) color = COLORS[i];
+        StyleEditor();
+        if (colorsOpen) ShowColors(FALSE);
+        RefreshToolbar();
+        return;
+    }
     color = COLORS[i];
     if (tool == T_ERASER) tool = T_PEN;
     if (tool == T_SELECT) {         /* recolor the selected shape */
@@ -940,7 +1321,7 @@ static void SelectColor(int i)
         if (s) { s->color = color; RenderAll(); }
     }
     if (colorsOpen) ShowColors(FALSE);
-    InvalidateRect(toolbar, NULL, FALSE);
+    RefreshToolbar();
 }
 
 static void ChangeSize(int d)
@@ -1334,8 +1715,10 @@ static void SaveScreenshot(void)
 static void Command(int id)
 {
     if (busy || editing >= 0) return;
+    /* anything but styling finishes the text being typed */
+    if (editor.hwnd && id < B_COLOR && id != B_SMALLER && id != B_BIGGER && id != B_MORE && !IS_SLIDER(id)) CloseEditor();
     if (id >= B_COLOR) { SelectColor(id - B_COLOR); return; }
-    if (id <= T_SELECT) { SelectTool((Tool)id); return; }
+    if (id <= T_NOTE) { SelectTool((Tool)id); return; }
     switch (id) {
     case B_DRAW:    SetDrawMode(!drawMode); break;
     case B_UNDO:    Undo(); break;
@@ -1344,7 +1727,7 @@ static void Command(int id)
     case B_SMALLER: ChangeSize(-1); break;
     case B_BIGGER:  ChangeSize(1); break;
     case B_SAVE:    SaveScreenshot(); break;
-    case B_AUTO:    autoShape = !autoShape; InvalidateRect(toolbar, NULL, FALSE); break;
+    case B_AUTO:    autoShape = !autoShape; RefreshToolbar(); break;
     case B_MORE:    ShowColors(!colorsOpen); break;
     case B_EXIT:    DestroyWindow(overlay); break;
     }
@@ -1368,6 +1751,8 @@ static void KeyDown(WPARAM key)
     case 'A': Command(T_ARROW); break;
     case 'E': Command(T_ERASER); break;
     case 'V': Command(T_SELECT); break;
+    case 'T': Command(T_TEXT); break;
+    case 'N': Command(T_NOTE); break;
     case 'S': Command(B_AUTO); break;
     case VK_OEM_4: Command(B_SMALLER); break;   /* [ */
     case VK_OEM_6: Command(B_BIGGER); break;    /* ] */
@@ -1408,6 +1793,8 @@ static void LayoutToolbar(void)
     AddButton(&x, T_RECT, 36, L"Rectangle (R, hold Shift for a square)");
     AddButton(&x, T_ELLIPSE, 36, L"Circle (C, hold Shift for a perfect circle)");
     AddButton(&x, T_ARROW, 36, L"Arrow (A)");
+    AddButton(&x, T_TEXT, 36, L"Text: click anywhere and type (T)");
+    AddButton(&x, T_NOTE, 36, L"Note: a small notepad (N)");
     AddButton(&x, T_ERASER, 36, L"Eraser (E)");
     AddButton(&x, T_SELECT, 36, L"Select: move, resize, recolor or delete a shape (V)");
     AddButton(&x, B_AUTO, 36, L"Auto shape on/off: rough pencil shapes become clean ones (S)");
@@ -1420,6 +1807,11 @@ static void LayoutToolbar(void)
     AddButton(&x, B_SLIDER, 100, L"Thickness: drag to adjust");
     AddButton(&x, B_BIGGER, 28, L"Thicker (] or mouse wheel)");
     x += 54;                        /* "12 px" goes here */
+    opacityOpen = OpacityShown();
+    if (opacityOpen) {
+        AddButton(&x, B_OPACITY, 100, L"Highlighter opacity: drag to adjust (Shift + mouse wheel)");
+        x += 46;                    /* "40%" goes here */
+    }
     AddButton(&x, B_UNDO, 36, L"Undo (Ctrl+Z)");
     AddButton(&x, B_REDO, 36, L"Redo (Ctrl+Y)");
     AddButton(&x, B_CLEAR, 36, L"Clear everything (Delete or Ctrl+Alt+C)");
@@ -1478,6 +1870,20 @@ static void PaintIcon(void *g, int id, DWORD argb)
         GdipDrawRectangle(g, pen, 5, 5, 14, 14);
         for (i = 0; i < 4; i++) GdipFillRectangle(g, brush, i & 1 ? 16.0f : 2.0f, i & 2 ? 16.0f : 2.0f, 6, 6);
         break; }
+    case T_TEXT:
+        Line(g, pen, 5, 5, 19, 5);
+        Line(g, pen, 12, 5, 12, 20);
+        Line(g, pen, 5, 5, 5, 8);
+        Line(g, pen, 19, 5, 19, 8);
+        break;
+    case T_NOTE: {
+        PointF p[] = { {4,3}, {20,3}, {20,15}, {14,21}, {4,21}, {4,3} };
+        PointF fold[] = { {20,15}, {14,15}, {14,21} };
+        GdipDrawLines(g, pen, p, 6);
+        GdipDrawLines(g, pen, fold, 3);
+        Line(g, pen, 8, 8, 16, 8);
+        Line(g, pen, 8, 12, 14, 12);
+        break; }
     case B_AUTO: {
         PointF p[] = { {9,3}, {16,14}, {2,14}, {9,3} };
         GdipDrawLines(g, pen, p, 4);
@@ -1534,6 +1940,21 @@ static void FillDot(void *g, float cx, float cy, float d, DWORD argb)
     GdipDeleteBrush(b);
 }
 
+/* A value such as "12 px", drawn to the right of a button. */
+static void DrawValue(HDC dc, const Button *b, int width, const WCHAR *text)
+{
+    RECT r = { b->rc.right, b->rc.top, b->rc.right + PX(width), b->rc.bottom };
+    HFONT font = CreateFontW(-PX(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                             ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, RGB(242, 243, 245));
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    GdiFlush();
+}
+
 static void PaintToolbar(HDC target)
 {
     Surface s;
@@ -1548,7 +1969,7 @@ static void PaintToolbar(HDC target)
     for (i = 0; i < buttonCount; i++) {
         Button *b = &buttons[i];
         float cx = (b->rc.left + b->rc.right) / 2.0f, cy = (b->rc.top + b->rc.bottom) / 2.0f;
-        BOOL active = b->id == B_DRAW ? drawMode : b->id == B_AUTO ? autoShape : (b->id <= T_SELECT && drawMode && b->id == (int)tool);
+        BOOL active = b->id == B_DRAW ? drawMode : b->id == B_AUTO ? autoShape : (b->id <= T_NOTE && drawMode && b->id == (int)tool);
         BOOL enabled = b->id == B_UNDO ? shapeCount > 0 : b->id == B_REDO ? shapeCount < shapeTotal : TRUE;
 
         if (b->id >= B_COLOR) {
@@ -1558,9 +1979,11 @@ static void PaintToolbar(HDC target)
             FillDot(s.g, cx, cy, (c == color ? 16 : 18) * ui, 0xFF000000 | c);
             continue;
         }
-        if (b->id == B_SLIDER) {
+        if (IS_SLIDER(b->id)) {
             float left = b->rc.left + PX(8), width = b->rc.right - PX(8) - left;
-            float at = width * (max(MINSIZE, CurrentSize()) - MINSIZE) / (MAXSIZE - MINSIZE);
+            float at = b->id == B_OPACITY
+                ? width * (CurrentOpacity() - MINOPACITY) / (MAXOPACITY - MINOPACITY)
+                : width * (max(MINSIZE, CurrentSize()) - MINSIZE) / (MAXSIZE - MINSIZE);
             void *br;
             GdipCreateSolidFill(0xFF5C616B, &br);
             GdipFillRectangle(s.g, br, left, cy - 2 * ui, width, 4 * ui);
@@ -1568,7 +1991,12 @@ static void PaintToolbar(HDC target)
             GdipCreateSolidFill(0xFF2F6FED, &br);
             GdipFillRectangle(s.g, br, left, cy - 2 * ui, at, 4 * ui);
             GdipDeleteBrush(br);
-            FillDot(s.g, left + at, cy, (hoverId == B_SLIDER ? 17 : 15) * ui, 0xFFF2F3F5);
+            FillDot(s.g, left + at, cy, (hoverId == b->id ? 17 : 15) * ui, 0xFFF2F3F5);
+            if (b->id == B_OPACITY) {
+                WCHAR text[16];
+                swprintf(text, 16, L"%d%%", CurrentOpacity());
+                DrawValue(s.dc, b, 46, text);
+            }
             continue;
         }
         if (active || (b->id == hoverId && enabled)) {
@@ -1591,19 +2019,10 @@ static void PaintToolbar(HDC target)
         GdipResetWorldTransform(s.g);
 
         if (b->id == B_BIGGER) {    /* thickness value sits right of the plus button */
-            RECT r = { b->rc.right, b->rc.top, b->rc.right + PX(52), b->rc.bottom };
             WCHAR text[16];
-            HFONT font = CreateFontW(-PX(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                     ANTIALIASED_QUALITY, 0, L"Segoe UI");
-            HGDIOBJ old = SelectObject(s.dc, font);
             if (CurrentSize()) swprintf(text, 16, L"%d px", CurrentSize());
             else wcscpy(text, L"- px");         /* Select tool with nothing selected */
-            SetTextColor(s.dc, RGB(242, 243, 245));
-            SetBkMode(s.dc, TRANSPARENT);
-            DrawTextW(s.dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(s.dc, old);
-            DeleteObject(font);
-            GdiFlush();
+            DrawValue(s.dc, b, 52, text);
         }
     }
     GdiFlush();
@@ -1664,15 +2083,24 @@ static void ShowColors(BOOL open)
     InvalidateRect(toolbar, NULL, FALSE);
 }
 
-/* Set the thickness from a mouse position on the slider. */
-static void SlideTo(int x)
+/* Redraw the toolbar, first adding or removing the opacity slider if needed. */
+static void RefreshToolbar(void)
+{
+    if (OpacityShown() != opacityOpen) ShowColors(colorsOpen);
+    else InvalidateRect(toolbar, NULL, FALSE);
+}
+
+/* Set the thickness or opacity from a mouse position on its slider. */
+static void SlideTo(int id, int x)
 {
     int i;
     for (i = 0; i < buttonCount; i++)
-        if (buttons[i].id == B_SLIDER) {
+        if (buttons[i].id == id) {
             int left = buttons[i].rc.left + PX(8), width = buttons[i].rc.right - PX(8) - left;
             int pos = max(0, min(width, x - left));
-            SetSize(MINSIZE + (pos * (MAXSIZE - MINSIZE) + width / 2) / width);
+            if (id == B_OPACITY) SetOpacity(MINOPACITY + (pos * (MAXOPACITY - MINOPACITY) + width / 2) / width);
+            else SetSize(MINSIZE + (pos * (MAXSIZE - MINSIZE) + width / 2) / width);
+            break;
         }
 }
 
@@ -1688,7 +2116,7 @@ static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return MA_NOACTIVATE;
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, hwnd, 0 };
-        if (pressedId == B_SLIDER && GetCapture() == hwnd) { SlideTo(GET_X_LPARAM(lp)); return 0; }
+        if (IS_SLIDER(pressedId) && GetCapture() == hwnd) { SlideTo(pressedId, GET_X_LPARAM(lp)); return 0; }
         id = HitButton(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (id != hoverId) { hoverId = id; InvalidateRect(hwnd, NULL, FALSE); }
         TrackMouseEvent(&t);
@@ -1700,9 +2128,9 @@ static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
         pressedId = HitButton(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (pressedId == B_SLIDER && !busy) {
+        if (IS_SLIDER(pressedId) && !busy) {
             SetCapture(hwnd);
-            SlideTo(GET_X_LPARAM(lp));
+            SlideTo(pressedId, GET_X_LPARAM(lp));
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -1712,7 +2140,7 @@ static LRESULT CALLBACK ToolbarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pressedId = -1;
         return 0;
     case WM_LBUTTONUP:
-        if (pressedId == B_SLIDER) {
+        if (IS_SLIDER(pressedId)) {
             pressedId = -1;
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
@@ -1748,7 +2176,8 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == HK_QUIT) Command(B_EXIT);
         return 0;
     case WM_LBUTTONDOWN:
-        if (drawMode && !busy && !MOUSE_BUSY) BeginStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (editor.hwnd) CloseEditor();     /* a click outside finishes typing */
+        else if (drawMode && !busy && !MOUSE_BUSY) BeginStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_MOUSEMOVE:
         if (dragging) MoveStroke(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), (wp & MK_SHIFT) != 0);
@@ -1762,7 +2191,10 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (editing >= 0) EndEdit();
         return 0;
     case WM_MOUSEWHEEL:
-        if (!busy) ChangeSize(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1);
+        if (busy) return 0;
+        if ((wp & MK_SHIFT) && OpacityShown()) {
+            if (!MOUSE_BUSY) SetOpacity(CurrentOpacity() + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5));
+        } else ChangeSize(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1);
         return 0;
     case WM_KEYDOWN:
         KeyDown(wp);
@@ -1770,7 +2202,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR: {
         POINT p;
         int k;
-        LPCWSTR id = tool == T_SELECT ? IDC_ARROW : IDC_CROSS;
+        LPCWSTR id = tool == T_SELECT ? IDC_ARROW : tool == T_TEXT ? IDC_IBEAM : IDC_CROSS;
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
         k = HitHandle((float)p.x, (float)p.y);
@@ -1840,7 +2272,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
     RegisterClassW(&wc);
 
     colorsOpen = TRUE;              /* measure at full width, start collapsed */
+    tool = T_HIGHLIGHT;
     LayoutToolbar();
+    tool = T_PEN;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     if (toolbarW > work.right - work.left) {        /* small screen: shrink to fit */
         ui *= (float)(work.right - work.left) / toolbarW;
@@ -1879,7 +2313,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     SurfaceFree(&canvas);
     SurfaceFree(&frame);
-    while (shapeTotal > 0) free(shapes[--shapeTotal].pts);
+    while (shapeTotal > 0) {
+        shapeTotal--;
+        free(shapes[shapeTotal].pts);
+        free(shapes[shapeTotal].text);
+    }
     free(shapes);
     GdiplusShutdown(gdip);
     CloseHandle(once);

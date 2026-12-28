@@ -26,12 +26,14 @@ Create a desktop shortcut to `ScreenMark.exe`, open its Properties, click **Shor
 |---|---|
 | P / H / E | Pen / Highlighter / Eraser |
 | R / C / A | Rectangle / Circle / Arrow (Shift = square or perfect circle) |
+| T / N | Text / Note: click to type; Esc or a click outside finishes. Click it again to edit, drag to move |
 | V | Select a shape: drag to move, drag a handle to resize, Delete to remove it |
 | Drag the line of a new shape | Move it |
 | Ctrl + drag any shape | Move it, with any tool |
 | S | Auto shape on / off |
 | 1 - 8 | Colors (the toolbar shows black and red; > shows all) |
 | Slider, [ ] or mouse wheel | Thickness, 1 - 60 px (each tool keeps its own) |
+| Second slider or Shift + mouse wheel | Highlighter opacity, 10 - 90% |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Delete | Clear (with Select: remove the selected shape) |
 | Ctrl+S | Save screenshot |
