@@ -1,0 +1,2 @@
+/* Program icon; main.c loads it by this number for the toolbar logo. */
+1 ICON "ScreenMark.ico"

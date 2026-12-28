@@ -1775,6 +1775,8 @@ static void KeyDown(WPARAM key)
 #define BAR_H 32                    /* toolbar height, button and icon size at 100% scaling */
 #define BTN 25
 #define ICON 15
+#define LOGO 24
+#define LOGO_X 16                   /* right of the drag handle */
 
 static int toolbarW, toolbarH;
 static int dividers[8], dividerCount;
@@ -1800,7 +1802,7 @@ static void LayoutToolbar(void)
     static const WCHAR *names[] = {
         L"Red (1)", L"Orange (2)", L"Yellow (3)", L"Green (4)",
         L"Blue (5)", L"Purple (6)", L"White (7)", L"Black (8)" };
-    int x = 16, i;
+    int x = LOGO_X + LOGO + 6, i;
     buttonCount = dividerCount = 0;
     AddButton(&x, B_DRAW, BTN, L"Drawing on/off (Ctrl+Alt+D, Esc to stop)");
     AddDivider(&x);
@@ -2028,6 +2030,7 @@ static void PaintToolbar(HDC target)
 {
     Surface s;
     HFONT icons;
+    HICON logo;
     int i;
     if (!SurfaceInit(&s, toolbarW, toolbarH, FMT_RGB32)) return;
     GdipGraphicsClear(s.g, 0xFF24262B);
@@ -2037,6 +2040,13 @@ static void PaintToolbar(HDC target)
 
     for (i = 0; i < 6; i++)         /* drag handle */
         FillDot(s.g, (6 + i % 2 * 4) * ui, (BAR_H / 2 - 5 + i / 2 * 5) * ui, 2 * ui, 0xFF7A7F89);
+    GdiFlush();
+    logo = LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, PX(LOGO), PX(LOGO), 0);
+    if (logo) {
+        DrawIconEx(s.dc, PX(LOGO_X), (toolbarH - PX(LOGO)) / 2, logo, PX(LOGO), PX(LOGO), 0, NULL, DI_NORMAL);
+        DestroyIcon(logo);
+        GdiFlush();
+    }
     for (i = 0; i < dividerCount; i++) {
         RECT line = { PX(dividers[i]), PX(8), PX(dividers[i]) + 1, PX(BAR_H - 8) };
         void *br;
@@ -2368,6 +2378,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE prev, LPSTR cmd, int show)
 
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     wc.lpfnWndProc = OverlayProc;
     wc.lpszClassName = L"ScreenMarkOverlay";
     RegisterClassW(&wc);

@@ -1,3 +1,5 @@
+<img src="logo.png" width="96" alt="ScreenMark logo">
+
 # ScreenMark
 
 Draw on top of any Windows application. Written in C (Win32 + GDI+).
